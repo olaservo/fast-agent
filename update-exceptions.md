@@ -50,6 +50,19 @@ When upgrading any dependency listed below:
 
 ---
 
+## `rich`
+
+- **Live transcript writes (`src/fast_agent/ui/progress/display.py`)**
+  - `print_transcript()` holds `Live._lock` across `Console.print()`. The Live
+    render hook otherwise releases its lock after capturing the cursor reset,
+    before render/write, so a concurrent refresh can change the active frame height.
+  - Check on upgrade: verify the lock is still reentrant and shared by refresh,
+    or migrate to a public atomic print operation.
+  - Tests: `tests/unit/fast_agent/ui/test_rich_progress.py` and
+    `tests/unit/fast_agent/ui/test_ptc_tool_display.py`.
+
+---
+
 ## `textual-image`
 
 - **Private `_terminal` probe & cell-size helpers (`src/fast_agent/ui/terminal_images/probe.py`, `renderer.py`, `sixel.py`, `halfcell.py`, `src/fast_agent/cli/checks/terminal.py`)**
@@ -99,6 +112,33 @@ When upgrading any dependency listed below:
   - Check on upgrade: verify whether `DefaultAsyncHttpxClient(trust_env=False)`
     no longer installs proxy mounts and whether `AsyncAnthropic._custom_headers`
     behavior changed.
+
+---
+
+## `mcp`
+
+- **Wire-order Events push stream routing and caller-minted `request_id` (`src/fast_agent/mcp/client_connection.py`, `src/fast_agent/mcp/events_stream.py`)**
+  - `_FastAgentMcpClient._build_session()` chains `ClientSession._intercept_notification`
+    to route `notifications/events/*` synchronously on the dispatcher receive loop
+    in wire order.
+  - `MCPClientConnection._send_stream_request()` uses `ClientSession._stamp()` and
+    `ClientSession._dispatcher.send_raw_request(..., opts)` with
+    `CallOptions(request_id=...)` (omitting `timeout` so idle push streams are not
+    killed by the session read timeout) while preserving `Mcp-Name` header encoding
+    and `StreamEventsResult` validation.
+  - Why: in `mcp==2.3.0`, typed `ClientSession.send_request()` does not expose
+    `CallOptions.request_id` (needed to correlate `notifications/events/*` frames
+    before send), and `ClientExtension.notifications()` dispatches each notification
+    method through a separate 256-item FIFO queue (which can reorder `event`,
+    `heartbeat`, `active`, and `terminated` frames relative to each other and the
+    stream response).
+  - Check on upgrade: verify `Client._build_session`,
+    `ClientSession._intercept_notification`, `ClientSession._stamp`,
+    `ClientSession._dispatcher.send_raw_request`, and `CallOptions["request_id"]`,
+    or migrate to public SDK Events / caller-id APIs when added.
+  - Tests: `tests/unit/fast_agent/mcp/test_events_stream.py`,
+    `tests/unit/fast_agent/mcp/test_events_subscriptions.py`,
+    `tests/integration/mcp_2026/test_modern_events.py`.
 
 ---
 
