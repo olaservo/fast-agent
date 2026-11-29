@@ -67,7 +67,7 @@ than rewriting scrollback. In the live progress panel, concurrent MCP calls
 from the same sandbox cell share one row.
 
 In compact PTC output, the built-in `events()` tool leads with the outcome
-(for example, `Subscribed to playground/system.heartbeat`) instead of separate
+(for example, `Subscribed to playground/system.pulse`) instead of separate
 `in:` and `out:` rows. Discovery and status show up to three entries in a tree,
 followed by a count of any remaining entries. If a call is slow, the initial
 activity line and its completion share the same call ID. Full detail and sandbox
@@ -468,6 +468,8 @@ FAST_AGENT_TEST_HC=1 uv run pytest tests/integration/ui/test_hc_queued_input.py 
 ```
 
 ### Starting fast-agent with `hc`
+
+See [Working with Herdr](herdr.md) for templates, the wake loop, cross-machine workflows, and built-in integrations.
 
 fast-agent does not take its first message as a positional argument
 (`hc run --bg fast-agent "task"` fails with an explanation). Either start it and
