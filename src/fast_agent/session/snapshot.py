@@ -1363,6 +1363,8 @@ def _capture_event_subscriptions(
 
     snapshots: list[SessionEventSubscriptionSnapshot] = []
     for subscription in subscriptions:
+        if subscription.origin == "task":
+            continue
         snapshots.append(
             SessionEventSubscriptionSnapshot(
                 server=subscription.server_name,
