@@ -22,7 +22,9 @@ from mcp_types import (
     Result,
     ServerCapabilities,
 )
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+
+from fast_agent.core.logging.logger import get_logger
 
 __all__ = [
     "TASKS_EXTENSION",
@@ -39,6 +41,8 @@ __all__ = [
     "DetailedTask",
     "DETAILED_TASK_ADAPTER",
     "ModernCreateTaskResult",
+    "TaskEventSource",
+    "parse_task_event_source",
     "GetTaskRequestParams",
     "GetTaskRequest",
     "WorkingTaskResult",
@@ -68,6 +72,8 @@ __all__ = [
     "server_supports_tasks",
     "dump_task_wire",
 ]
+
+logger = get_logger(__name__)
 
 TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
 TASK_STATUS_NOTIFICATION = "notifications/tasks"
@@ -143,6 +149,33 @@ class ModernCreateTaskResult(Result, TaskBase):
     """Flat SEP-2663 ``CreateTaskResult`` (``resultType: "task"``)."""
 
     result_type: Literal["task"] = Field(alias="resultType")
+
+
+class TaskEventSource(BaseModel):
+    """Draft ``CreateTaskResult.eventSource`` (Task Event Sources, ext-events PR 2)."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    name: str
+    # The draft calls this ``input``; SEP-3415 calls subscription arguments ``arguments``.
+    arguments: dict[str, Any] = Field(
+        default_factory=dict, validation_alias=AliasChoices("input", "arguments")
+    )
+    initial_cursor: str | None = Field(default=None, alias="initialCursor")
+
+
+def parse_task_event_source(created: ModernCreateTaskResult) -> TaskEventSource | None:
+    """Return the task's draft ``eventSource``, or None when absent or malformed."""
+    raw = (created.model_extra or {}).get("eventSource")
+    if raw is None:
+        return None
+    try:
+        return TaskEventSource.model_validate(raw)
+    except ValidationError as exc:
+        logger.warning(
+            "Ignoring malformed task eventSource: " + str(exc).replace(created.task_id, "<task>")
+        )
+        return None
 
 
 class GetTaskRequestParams(RequestParams):

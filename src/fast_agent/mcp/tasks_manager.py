@@ -59,6 +59,7 @@ from fast_agent.mcp.tasks_extension import (
     UpdateTaskRequest,
     UpdateTaskRequestParams,
     UpdateTaskResult,
+    parse_task_event_source,
 )
 from fast_agent.mcp.uri_security import sanitize_call_tool_result
 
@@ -68,6 +69,8 @@ if TYPE_CHECKING:
     from mcp.client.session import ClientSession
 
     from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
+    from fast_agent.mcp.task_event_sources import TaskEventSourceLinks
+    from fast_agent.mcp.tasks_extension import TaskEventSource
     from fast_agent.mcp.url_elicitation_required import URLElicitationDisplayItem
 
 logger = get_logger(__name__)
@@ -597,8 +600,10 @@ class McpTaskManager(WakeSource):
         owner: str | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         jitter: Callable[[], float] = random.random,
+        event_sources: TaskEventSourceLinks | None = None,
     ) -> None:
         self._requests = requests
+        self._event_sources = event_sources
         self._owner = owner or f"tasks:{id(self)}"
         self._sleep = sleep
         self._jitter = jitter
@@ -756,6 +761,23 @@ class McpTaskManager(WakeSource):
         self._by_remote[remote_key] = handle
         return entry
 
+    def attach_event_source(self, entry: TaskEntry, source: TaskEventSource) -> bool:
+        """Subscribe to a task's draft ``eventSource``; False when it cannot be followed."""
+        if self._event_sources is None:
+            return False
+        return self._event_sources.attach(entry, source)
+
+    def event_source_key(self, handle: str) -> str | None:
+        """Return the event subscription key opened for ``handle``'s event source, if any."""
+        if self._event_sources is None:
+            return None
+        return self._event_sources.subscription_key(handle)
+
+    def finish_event_source(self, entry: TaskEntry) -> None:
+        """End the task's event source subscription once the task is terminal."""
+        if self._event_sources is not None and entry.is_terminal:
+            self._event_sources.finish(entry.handle)
+
     def _apply_common_fields(
         self,
         entry: TaskEntry,
@@ -810,6 +832,7 @@ class McpTaskManager(WakeSource):
         # An unchanged working poll must not wake the other poll loop, which would poll at once.
         if (entry.status, entry.status_message) != before or entry.status != "working":
             entry.status_event.set()
+        self.finish_event_source(entry)
         return True
 
     async def _apply_task_state(
@@ -854,6 +877,7 @@ class McpTaskManager(WakeSource):
             )
             entry.state_seq += 1
             entry.status_event.set()
+            self.finish_event_source(entry)
             return True
 
         if entry.is_terminal:
@@ -868,6 +892,7 @@ class McpTaskManager(WakeSource):
         entry.error = None
         entry.state_seq += 1
         entry.status_event.set()
+        self.finish_event_source(entry)
         return True
 
     async def _drain_pending_push(
@@ -998,6 +1023,7 @@ class McpTaskManager(WakeSource):
         )
         entry.state_seq += 1
         entry.status_event.set()
+        self.finish_event_source(entry)
 
     def start_background_watcher(self, handle: str) -> None:
         """Start (or ensure) a background non-interactive poller for ``handle``."""
@@ -1305,6 +1331,8 @@ class McpTaskManager(WakeSource):
         entry = self._entries.pop(handle, None)
         if entry is not None:
             self._by_remote.pop((entry.server_name, entry.remote_task_id), None)
+        if self._event_sources is not None:
+            self._event_sources.drop(handle)
         self._notified_input_keys.pop(handle, None)
         self._drop_queued_for_handle(handle)
 
@@ -1542,9 +1570,13 @@ class McpTaskManager(WakeSource):
             await asyncio.gather(*tasks, return_exceptions=True)
         for entry in self._entries.values():
             entry.watcher_task = None
+        if self._event_sources is not None:
+            await self._event_sources.aclose()
         clear_mcp_event_counts(owner=self._owner)
 
     async def reset(self) -> None:
+        if self._event_sources is not None:
+            await self._event_sources.reset()
         await self.aclose()
         self._entries.clear()
         self._by_remote.clear()
@@ -1594,6 +1626,12 @@ class TasksClientExtension(ClientExtension):
                     self._callbacks.transport_notification_handler(method)
         except Exception as exc:
             logger.debug(f"Ignoring invalid notifications/tasks payload: {exc}")
+        return True
+
+    def _task_event_sources_enabled(self) -> bool:
+        context = self._callbacks.context
+        if context is not None and context.config is not None and context.config.mcp is not None:
+            return context.config.mcp.client.task_event_sources
         return True
 
     def _resolve_foreground_timeout(self) -> float:
@@ -1709,6 +1747,10 @@ class TasksClientExtension(ClientExtension):
                 created=created,
                 wake=True,
             )
+            if self._task_event_sources_enabled():
+                event_source = parse_task_event_source(created)
+                if event_source is not None:
+                    task_manager.attach_event_source(entry, event_source)
         else:
             entry = TaskEntry(
                 handle="task-1",
@@ -1964,5 +2006,8 @@ class TasksClientExtension(ClientExtension):
             detached = True
             raise
         finally:
-            if task_manager is not None and not detached and not entry.is_terminal:
-                task_manager._remove_entry(entry.handle)
+            if task_manager is not None and not detached:
+                if entry.is_terminal:
+                    task_manager.finish_event_source(entry)
+                else:
+                    task_manager._remove_entry(entry.handle)

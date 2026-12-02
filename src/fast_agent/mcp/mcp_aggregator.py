@@ -103,6 +103,7 @@ from fast_agent.mcp.skills_extension import (
     ListSkillsResult,
     ReadResourceDirectoryResult,
 )
+from fast_agent.mcp.task_event_sources import TaskEventSourceLinks
 from fast_agent.mcp.tasks_extension import (
     CancelTaskResult,
     GetTaskResult,
@@ -180,7 +181,9 @@ class _EventsWakeSource:
         items: list[BackgroundWaitItem] = []
         for sub in self._aggregator.active_wake_subscriptions():
             label = f"{sub.server_name}/{sub.name}"
-            if sub.arguments:
+            if sub.task is not None:
+                label = f"{label} ({sub.task.handle})"
+            elif sub.arguments:
                 args = ", ".join(f"{k}={v}" for k, v in sorted(sub.arguments.items()))
                 label = f"{label} ({args})"
             items.append(BackgroundWaitItem(kind="event", label=label))
@@ -3093,6 +3096,7 @@ class MCPAggregator(ContextDependent):
             self._tasks = McpTaskManager(
                 self,
                 owner=f"tasks:{id(self)}",
+                event_sources=TaskEventSourceLinks(self),
             )
         return self._tasks
 
