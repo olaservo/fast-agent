@@ -20,6 +20,22 @@ mcp:
     task_foreground_timeout_seconds: 30.0
 ```
 
+## Task event sources (experimental)
+
+`fast-agent` supports the draft [Task Event Sources](https://github.com/modelcontextprotocol/ext-events/pull/2) proposal, which adds an optional `eventSource` (`name`, `input`, `initialCursor`) to `CreateTaskResult`. `arguments` is accepted as an alias for `input`.
+
+When a task carries an `eventSource` and the same server supports [MCP Events](events.md), `fast-agent` subscribes to that event type with wake on, starting from `initialCursor` when present. Poll or push delivery follows what the event type offers. Events arrive as `<mcp-event ... task="task-1">` blocks and wake an idle agent through `agent.background_wake`. Task status is still watched through `tasks/get` as usual.
+
+When the task reaches a terminal status (completed, failed, cancelled or expired), the subscription is polled once more and then marked completed. It is removed when the task is cleared from local history. `/events` and `events(action="status")` list it with the task handle, and the server's `taskId` is replaced by the handle in arguments, event ids and payloads. Task subscriptions are not saved in session snapshots.
+
+If the server lacks Events or the subscription fails, the failure is logged and the task continues as normal. To turn the behaviour off:
+
+```yaml
+mcp:
+  client:
+    task_event_sources: false
+```
+
 ## Model tool (`tasks`)
 
 When any attached server advertises `io.modelcontextprotocol/tasks` (or tracked tasks exist), the built-in `tasks` tool is exposed:
