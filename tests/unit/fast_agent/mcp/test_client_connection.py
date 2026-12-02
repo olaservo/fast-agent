@@ -30,6 +30,7 @@ from fast_agent.mcp.events_extension import (
     ListEventsResult,
     PollEventsResult,
 )
+from fast_agent.mcp.groups_extension import GROUPS_EXTENSION, GetGroupResult, ListGroupsResult
 from fast_agent.mcp.skills_extension import (
     GetSkillResult,
     ListSkillsResult,
@@ -660,6 +661,107 @@ async def test_skills_extension_requests_and_parses_results(
             assert meta["io.modelcontextprotocol/protocolVersion"] == LATEST_PROTOCOL_VERSION
             assert isinstance(meta["io.modelcontextprotocol/clientInfo"], dict)
             assert isinstance(meta["io.modelcontextprotocol/clientCapabilities"], dict)
+
+
+class GroupsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[tuple[str, dict[str, object]]] = []
+        self.initialize_capabilities: dict[str, object] | None = None
+
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return await super().__call__(request)
+
+        payload = json.loads(request.content)
+        assert isinstance(payload, dict)
+        method = payload["method"]
+        if method == "initialize":
+            self.initialize_capabilities = payload["params"]["capabilities"]
+        if method in {"initialize", "notifications/initialized", "server/discover"}:
+            return await super().__call__(request)
+
+        params = payload.get("params", {})
+        assert isinstance(params, dict)
+        self.requests.append((method, params))
+        if method == "groups/list":
+            result: dict[str, object] = {
+                "resultType": "complete",
+                "groups": [{"name": "calendar", "title": "Calendar", "description": "Scheduling."}],
+                "nextCursor": "page-2",
+                "ttlMs": 60_000,
+                "cacheScope": "public",
+            }
+        else:
+            assert method == "groups/get"
+            assert params["name"] == "calendar"
+            result = {
+                "resultType": "complete",
+                "instructions": "Check for conflicts first.",
+                "tools": [
+                    {
+                        "name": "create_event",
+                        "description": "Create an event.",
+                        "inputSchema": {"type": "object"},
+                    }
+                ],
+                "resources": [{"uri": "docs://calendar/guide", "name": "guide"}],
+                "groups": [{"name": "calendar-admin", "description": "Shared calendars."}],
+                "cacheScope": "private",
+            }
+        return httpx2.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={"jsonrpc": "2.0", "id": payload["id"], "result": result},
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_mode", ["legacy", "modern"])
+async def test_groups_extension_is_advertised_and_results_parse(
+    protocol_mode: Literal["legacy", "modern"],
+) -> None:
+    simulator = GroupsResponseStreamableHTTPSimulator()
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(simulator))
+    transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+    callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+
+    async with MCPClientConnection(
+        transport,
+        callbacks,
+        cache=False,
+        protocol_mode=protocol_mode,
+        groups=True,
+    ) as connection:
+        listed = await connection.list_groups()
+        group = await connection.get_group("calendar")
+
+    await http_client.aclose()
+
+    assert isinstance(listed, ListGroupsResult)
+    assert [entry.name for entry in listed.groups] == ["calendar"]
+    assert listed.groups[0].title == "Calendar"
+    assert listed.next_cursor == "page-2"
+    assert listed.ttl_ms == 60_000
+    assert isinstance(group, GetGroupResult)
+    assert group.instructions == "Check for conflicts first."
+    assert group.tools is not None and group.tools[0].input_schema == {"type": "object"}
+    assert group.resources is not None and str(group.resources[0].uri) == "docs://calendar/guide"
+    assert group.groups is not None and group.groups[0].name == "calendar-admin"
+    assert group.prompts is None
+
+    assert [method for method, _ in simulator.requests] == ["groups/list", "groups/get"]
+    if protocol_mode == "modern":
+        for _, params in simulator.requests:
+            meta = params["_meta"]
+            assert isinstance(meta, dict)
+            capabilities = meta["io.modelcontextprotocol/clientCapabilities"]
+            assert capabilities["extensions"][GROUPS_EXTENSION] == {}
+    else:
+        assert simulator.initialize_capabilities is not None
+        extensions = simulator.initialize_capabilities["extensions"]
+        assert isinstance(extensions, dict)
+        assert extensions[GROUPS_EXTENSION] == {}
 
 
 class EventsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):

@@ -271,6 +271,7 @@ def create_client_connection(
         read_timeout_seconds=config.read_timeout_seconds,
         cache=cache,
         protocol_mode=config.protocol_mode,
+        groups=config.groups,
     )
 
 

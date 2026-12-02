@@ -125,6 +125,11 @@ from fast_agent.tools.file_read_access import (
     TOOL_FILE_READS,
     FileReadAccess,
 )
+from fast_agent.tools.groups_tool import (
+    GET_GROUP_TOOL_NAME,
+    build_get_group_tool,
+    execute_get_group,
+)
 from fast_agent.tools.image_gen import (
     ImageGenRuntime,
     ResolvedImageGenModel,
@@ -1346,6 +1351,12 @@ class McpAgent(ABC, ToolAgent):
             ):
                 return await execute_events_tool(self._aggregator, arguments)
 
+        if name == GET_GROUP_TOOL_NAME:
+            if self._aggregator.groups_capable_servers() and (
+                builtin_only or name not in self._execution_tools
+            ):
+                return await execute_get_group(self._aggregator, arguments)
+
         if name == HUMAN_INPUT_TOOL_NAME:
             if builtin_only and self._human_input_runtime_tool() is None:
                 return None
@@ -1804,6 +1815,7 @@ class McpAgent(ABC, ToolAgent):
             or (self._skill_reader is not None and name == READ_SKILL_TOOL_NAME)
             or self._shell.owns_shell_tool(name)
             or (name == EVENTS_TOOL_NAME and self._events_runtime_tool() is not None)
+            or (name == GET_GROUP_TOOL_NAME and bool(self._aggregator.groups_capable_servers()))
             or name == HUMAN_INPUT_TOOL_NAME
             or name in self._execution_tools
         )
@@ -2490,6 +2502,9 @@ class McpAgent(ABC, ToolAgent):
         events_tool = self._events_runtime_tool()
         if events_tool is not None and all(tool.name != events_tool.name for tool in tools):
             tools.append(events_tool)
+        groups_tool = await build_get_group_tool(self._aggregator)
+        if groups_tool is not None and all(tool.name != groups_tool.name for tool in tools):
+            tools.append(groups_tool)
         human_tool = self._human_input_runtime_tool()
         # ToolAgent may already install its own human input tool under the same name.
         if human_tool is not None and all(tool.name != human_tool.name for tool in tools):

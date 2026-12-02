@@ -7,6 +7,7 @@ from contextlib import AsyncExitStack, suppress
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from mcp.client import CacheConfig, CacheMode, Client, Transport
+from mcp.client.extension import advertise
 from mcp.shared.exceptions import MCPError
 from mcp.shared.inbound import MCP_NAME_HEADER, encode_header_value, find_invalid_x_mcp_header
 from mcp_types import (
@@ -45,6 +46,15 @@ from fast_agent.mcp.events_extension import (
     StreamEventsResult,
 )
 from fast_agent.mcp.events_stream import EventStream, EventStreamRouter
+from fast_agent.mcp.groups_extension import (
+    GROUPS_EXTENSION,
+    GetGroupRequest,
+    GetGroupRequestParams,
+    GetGroupResult,
+    ListGroupsRequest,
+    ListGroupsRequestParams,
+    ListGroupsResult,
+)
 from fast_agent.mcp.skills_extension import (
     GetSkillRequest,
     GetSkillRequestParams,
@@ -150,6 +160,7 @@ class MCPClientConnection:
         read_timeout_seconds: float | None = None,
         cache: bool = True,
         protocol_mode: Literal["auto", "modern", "legacy"] = "auto",
+        groups: bool = False,
     ) -> None:
         self.callbacks = callbacks
         self._event_streams = EventStreamRouter(
@@ -167,7 +178,7 @@ class MCPClientConnection:
             message_handler=callbacks.message_handler,
             client_info=callbacks.client_info,
             cache=CacheConfig() if cache else None,
-            extensions=[self._event_streams],
+            extensions=[self._event_streams, *([advertise(GROUPS_EXTENSION)] if groups else [])],
             event_streams=self._event_streams,
         )
 
@@ -344,6 +355,16 @@ class MCPClientConnection:
         """Get a single skill entry under the stable MCP Skills extension."""
         request = GetSkillRequest(params=GetSkillRequestParams(uri=uri))
         return await self._request(self.client.session.send_request(request, GetSkillResult))
+
+    async def list_groups(self, *, cursor: str | None = None) -> ListGroupsResult:
+        """List a server's top-level groups under the draft Groups extension."""
+        request = ListGroupsRequest(params=ListGroupsRequestParams(cursor=cursor))
+        return await self._request(self.client.session.send_request(request, ListGroupsResult))
+
+    async def get_group(self, name: str) -> GetGroupResult:
+        """Get one group's instructions and scoped primitives under the draft Groups extension."""
+        request = GetGroupRequest(params=GetGroupRequestParams(name=name))
+        return await self._request(self.client.session.send_request(request, GetGroupResult))
 
     async def read_directory(
         self,

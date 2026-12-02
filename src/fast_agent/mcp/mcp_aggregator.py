@@ -87,6 +87,12 @@ from fast_agent.mcp.events_subscriptions import (
     format_event_messages,
 )
 from fast_agent.mcp.gen_client import gen_client
+from fast_agent.mcp.groups_extension import (
+    GetGroupResult,
+    Group,
+    ListGroupsResult,
+    server_supports_groups,
+)
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.interfaces import ServerRegistryProtocol
 from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager, ServerConnection
@@ -126,12 +132,17 @@ logger = get_logger(__name__)  # This will be replaced per-instance when agent_n
 
 type MCPOperationClient = MCPClientConnection
 
+# groups/list pages followed before giving up on a server that keeps returning a cursor.
+_MAX_GROUP_PAGES = 50
+
 _CONNECTION_ERROR_REPLAY_SAFE_METHODS = frozenset(
     {
         "complete",
         "get_prompt",
+        "get_group",
         "get_skill",
         "list_events",
+        "list_groups",
         "list_skills",
         "list_prompts",
         "list_resource_templates",
@@ -539,6 +550,9 @@ class MCPAggregator(ContextDependent):
         # Maps server_name -> list of tools
         self._server_to_tool_map: dict[str, list[NamespacedTool]] = {}
         self._tool_map_lock = Lock()
+        # Draft Groups extension: each server's groups/list, and the scoped tools groups/get disclosed
+        self._top_groups: dict[str, list[Group]] = {}
+        self._disclosed_tools: dict[str, dict[str, NamespacedTool]] = {}
 
         # Cache for prompt objects, maps server_name -> list of prompt objects
         self._prompt_cache: dict[str, list[Prompt]] = {}
@@ -1244,6 +1258,8 @@ class MCPAggregator(ContextDependent):
                     self._namespaced_tool_map.pop(namespaced.namespaced_tool_name, None)
 
                 self._server_to_tool_map[server_name] = discovery.tools
+                self._top_groups.pop(server_name, None)
+                self._disclosed_tools.pop(server_name, None)
                 for tool in discovery.tools:
                     self._namespaced_tool_map[tool.namespaced_tool_name] = tool
                 self._prompt_cache[server_name] = discovery.prompts
@@ -1331,6 +1347,8 @@ class MCPAggregator(ContextDependent):
             async with self._tool_map_lock:
                 for namespaced in self._server_to_tool_map.pop(server_name, []):
                     self._namespaced_tool_map.pop(namespaced.namespaced_tool_name, None)
+                self._top_groups.pop(server_name, None)
+                self._disclosed_tools.pop(server_name, None)
             async with self._prompt_cache_lock:
                 self._prompt_cache.pop(server_name, None)
             self._mcp_skill_registries.pop(server_name, None)
@@ -1424,6 +1442,8 @@ class MCPAggregator(ContextDependent):
         async with self._tool_map_lock:
             for namespaced_tool in self._server_to_tool_map.pop(server_name, []):
                 self._namespaced_tool_map.pop(namespaced_tool.namespaced_tool_name, None)
+            self._top_groups.pop(server_name, None)
+            self._disclosed_tools.pop(server_name, None)
 
         async with self._prompt_cache_lock:
             self._prompt_cache.pop(server_name, None)
@@ -2724,6 +2744,12 @@ class MCPAggregator(ContextDependent):
                     )
                     for tool in new_tools
                 ]
+                listed = {tool.namespaced_tool_name for tool in new_namespaced_tools}
+                new_namespaced_tools.extend(
+                    tool
+                    for tool in self._disclosed_tools.get(server_name, {}).values()
+                    if tool.namespaced_tool_name not in listed
+                )
 
                 self._staged_discovery_tools[server_name] = new_namespaced_tools
                 try:
@@ -3020,6 +3046,63 @@ class MCPAggregator(ContextDependent):
             if server_conn is not None:
                 return server_conn.server_capabilities
         return None
+
+    def groups_capable_servers(self) -> list[str]:
+        """Return attached server names that declared the draft Groups extension (cached only)."""
+        return [
+            server_name
+            for server_name in self.server_names
+            if server_supports_groups(self.cached_capabilities(server_name))
+        ]
+
+    async def list_groups(self, server_name: str) -> list[Group]:
+        """Return a server's top-level groups, fetched with groups/list once per attachment."""
+        cached = self._top_groups.get(server_name)
+        if cached is not None:
+            return cached
+        groups: list[Group] = []
+        cursor: str | None = None
+        for _ in range(_MAX_GROUP_PAGES):
+            result: ListGroupsResult = await self._execute_on_server(
+                server_name=server_name,
+                operation_type="groups/list",
+                operation_name="",
+                method_name="list_groups",
+                method_args={"cursor": cursor} if cursor is not None else None,
+            )
+            groups.extend(result.groups)
+            cursor = result.next_cursor
+            if not cursor:
+                break
+        self._top_groups[server_name] = groups
+        return groups
+
+    async def get_group(self, server_name: str, name: str) -> GetGroupResult:
+        """Fetch a group with groups/get and register its scoped tools for later tools/call."""
+        result: GetGroupResult = await self._execute_on_server(
+            server_name=server_name,
+            operation_type="groups/get",
+            operation_name=name,
+            method_name="get_group",
+            method_args={"name": name},
+        )
+        if result.tools:
+            disclosed = self._disclosed_tools.setdefault(server_name, {})
+            display_name = self.server_display_name(server_name)
+            async with self._tool_map_lock:
+                listed = self._server_to_tool_map.setdefault(server_name, [])
+                for tool in result.tools:
+                    namespaced = NamespacedTool(
+                        tool=tool,
+                        server_name=server_name,
+                        namespaced_tool_name=create_namespaced_name(display_name, tool.name),
+                    )
+                    disclosed[tool.name] = namespaced
+                    # A primitive reached through several groups is registered once.
+                    if namespaced.namespaced_tool_name not in self._namespaced_tool_map:
+                        listed.append(namespaced)
+                        self._namespaced_tool_map[namespaced.namespaced_tool_name] = namespaced
+        return result
 
     def events_capable_servers(self) -> frozenset[str]:
         """Return attached server display names that declared MCP Events support (cached only)."""

@@ -308,6 +308,9 @@ class MCPServerSettings(BaseModel):
     include_instructions: bool = True
     """Whether to include this server's instructions in the system prompt (default: True)."""
 
+    groups: bool = True
+    """Whether to negotiate the draft Groups extension (io.modelcontextprotocol/groups) with this server (default: True)."""
+
     reconnect_on_disconnect: bool = True
     """Whether to automatically reconnect when the server session is terminated (e.g., 404).
 
