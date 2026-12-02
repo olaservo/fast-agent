@@ -28,7 +28,8 @@ _TASKS_TOOL_DESCRIPTION: Final = (
     "- `list`: list active and recent MCP tasks (opaque `task_id` handles, server/tool, status).\n"
     "- `status`: refresh and show detailed status/result for `task_id`.\n"
     "- `wait`: wait in the foreground for `task_id` (up to `wait_sec`, default 30s), fulfilling "
-    "any interactive `input_required` prompts while pausing the wait clock.\n"
+    "any interactive `input_required` prompts while pausing the wait clock. Returns early "
+    "when the task's event source delivers new events.\n"
     "- `cancel`: cooperatively cancel `task_id`.\n"
     "- `wake`: toggle automatic idle-prompt wakeups for `task_id` (`wake: true|false`).\n"
     'Detached tasks also deliver `<mcp-task task="...">` blocks automatically when they finish '
@@ -260,7 +261,9 @@ async def execute_tasks_tool(
                 raise ValueError("Parameter 'wait_sec' must be a number.")
             if raw_wait < 0:
                 raise ValueError("Parameter 'wait_sec' must be non-negative.")
-            entry = await manager.wait_for_task(task_id, wait_sec=float(raw_wait))
+            entry = await manager.wait_for_task(
+                task_id, wait_sec=float(raw_wait), return_on_events=True
+            )
             display_server = aggregator.server_display_name(entry.server_name)
             result = _ok_result(
                 _serialize_entry(entry, server_display_name=display_server, include_result=True),

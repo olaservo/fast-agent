@@ -424,6 +424,7 @@ class TaskEntry:
     pending_push_state: TaskStatusNotificationParams | None = field(default=None, repr=False)
     last_url_elicitations: list[URLElicitationDisplayItem] = field(default_factory=list, repr=False)
     watcher_task: asyncio.Task[None] | None = field(default=None, repr=False)
+    new_events: bool = field(default=False, repr=False)
 
     @property
     def is_terminal(self) -> bool:
@@ -604,6 +605,8 @@ class McpTaskManager(WakeSource):
     ) -> None:
         self._requests = requests
         self._event_sources = event_sources
+        if event_sources is not None:
+            event_sources.on_event = self._note_task_event
         self._owner = owner or f"tasks:{id(self)}"
         self._sleep = sleep
         self._jitter = jitter
@@ -1243,15 +1246,26 @@ class McpTaskManager(WakeSource):
             self.start_background_watcher(entry.handle)
         return entry
 
+    def _note_task_event(self, handle: str) -> None:
+        entry = self._entries.get(handle)
+        if entry is not None:
+            entry.new_events = True
+            entry.status_event.set()
+
     async def wait_for_task(
         self,
         handle: str,
         *,
         wait_sec: float = DEFAULT_FOREGROUND_TIMEOUT_SECONDS,
+        return_on_events: bool = False,
     ) -> TaskEntry:
-        """Foreground wait for ``handle``, fulfilling ``input_required`` while pausing the clock."""
+        """Foreground wait for ``handle``, fulfilling ``input_required`` while pausing the clock.
+
+        With ``return_on_events``, also return when the task's event source delivers an event.
+        """
         entry = self.require_entry(handle)
         entry.last_url_elicitations = []
+        entry.new_events = False
         deadline = time.monotonic() + max(0.0, wait_sec)
 
         while True:
@@ -1300,6 +1314,10 @@ class McpTaskManager(WakeSource):
                 await asyncio.wait_for(entry.status_event.wait(), timeout=step)
             except TimeoutError:
                 pass
+            if return_on_events and entry.new_events and not entry.is_terminal:
+                entry.new_events = False
+                self.start_background_watcher(entry.handle)
+                return entry
 
     async def cancel_task(self, handle: str) -> TaskEntry:
         """Send cooperative ``tasks/cancel`` for ``handle`` and refresh remote status."""

@@ -43,6 +43,7 @@ from fast_agent.mcp.tasks_extension import (
     GetTaskResult,
     ModernCreateTaskResult,
     UpdateTaskResult,
+    WorkingTaskResult,
     parse_task_event_source,
 )
 from fast_agent.mcp.tasks_manager import McpTaskManager, TasksClientExtension
@@ -443,5 +444,47 @@ async def test_task_reset_removes_task_subscriptions() -> None:
         await host.tasks.reset()
         assert host.events.subscriptions() == []
         assert host.tasks.event_source_key(entry.handle) is None
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_tasks_wait_returns_early_when_the_event_source_delivers() -> None:
+    host = _Host()
+    try:
+        entry = host.tasks.register_created(
+            server_name="ci", tool_name="run_ci", created=_created()
+        )
+        source = parse_task_event_source(_created(_source()))
+        assert source is not None
+        assert host.tasks.attach_event_source(entry, source)
+        await _until(lambda: host.tasks.event_source_key(entry.handle) is not None)
+        working = WorkingTaskResult(
+            taskId=REMOTE_ID,
+            status="working",
+            createdAt=_now(),
+            lastUpdatedAt=_now(),
+            ttlMs=600_000,
+            pollIntervalMs=60_000,
+        )
+        host.requests.responses.extend([working] * 10)
+
+        plain = asyncio.create_task(host.tasks.wait_for_task(entry.handle, wait_sec=0.3))
+        host.server.queued.append(_occurrence("ignored by a plain wait"))
+        key = host.tasks.event_source_key(entry.handle)
+        assert key is not None
+        assert host.events.poll_now(key)
+        assert not (await plain).is_terminal
+
+        waiting = asyncio.create_task(
+            host.tasks.wait_for_task(entry.handle, wait_sec=30, return_on_events=True)
+        )
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+        host.server.queued.append(_occurrence("log line"))
+        assert host.events.poll_now(key)
+        async with asyncio.timeout(2):
+            returned = await waiting
+        assert returned.status == "working"
     finally:
         await host.aclose()

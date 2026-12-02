@@ -9,7 +9,7 @@ task reaches a terminal status. Task status is still watched via ``tasks/get``.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.events_extension import server_supports_mcp_events
@@ -45,6 +45,8 @@ class TaskEventSourceLinks:
         self._finished: set[str] = set()
         self._dropped: set[str] = set()
         self._background: set[asyncio.Task[Any]] = set()
+        self._listening = False
+        self.on_event: Callable[[str], None] | None = None
 
     def subscription_key(self, handle: str) -> str | None:
         """Return the event subscription key opened for ``handle``, if any."""
@@ -60,6 +62,9 @@ class TaskEventSourceLinks:
             return False
         if entry.handle in self._keys or entry.handle in self._subscribing:
             return True
+        if not self._listening:
+            self._listening = True
+            self._host.events.add_listener(self._note_item)
         task = asyncio.create_task(
             self._subscribe(entry, source), name=f"mcp-task-event-source:{entry.handle}"
         )
@@ -96,6 +101,15 @@ class TaskEventSourceLinks:
         self._keys[handle] = subscription.key
         if handle in self._finished:
             await self._host.events.complete(subscription.key, final_poll=True)
+
+    def _note_item(self, item: Any) -> None:
+        """Tell the task manager which task an incoming event belongs to."""
+        if item.kind != "event" or self.on_event is None:
+            return
+        for handle, key in self._keys.items():
+            if key == item.subscription_key:
+                self.on_event(handle)
+                return
 
     def finish(self, handle: str) -> None:
         """End ``handle``'s subscription after its task reached a terminal status."""
