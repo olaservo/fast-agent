@@ -54,7 +54,7 @@ class _GroupsAggregator(MCPAggregator):
                     next_cursor="page-2",
                 )
             return ListGroupsResult(
-                groups=[Group(name="docs", description="Reference documentation.")]
+                groups=[Group(name="docs", title="Docs", description="Reference documentation.")]
             )
         assert method_name == "get_group"
         if method_args == {"name": "calendar"}:
@@ -119,6 +119,7 @@ async def test_get_group_tool_lists_groups_and_renders_contents() -> None:
     assert tool is not None
     assert tool.name == GET_GROUP_TOOL_NAME
     assert "- calendar: Scheduling and meetings." in (tool.description or "")
+    assert "- docs: Docs. Reference documentation." in (tool.description or "")
     assert tool.input_schema["required"] == ["name"]
 
     result = await execute_get_group(aggregator, {"name": "calendar"})

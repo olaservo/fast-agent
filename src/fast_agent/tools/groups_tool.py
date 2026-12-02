@@ -58,7 +58,7 @@ async def build_get_group_tool(aggregator: GroupsAggregatorProtocol) -> Tool | N
         suffix = (
             f" (server {aggregator.server_display_name(server_name)})" if len(servers) > 1 else ""
         )
-        lines.extend(f"- {group.name}{suffix}: {group.description}" for group in groups)
+        lines.extend(f"- {group.name}{suffix}: {_label(group)}" for group in groups)
     properties: dict[str, Any] = {
         "name": {"type": "string", "description": "Name of the group to fetch."},
     }
@@ -84,6 +84,13 @@ def _error(message: str) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=message)], is_error=True)
 
 
+def _label(group: Group) -> str:
+    """A group's title, when it has one, then its description."""
+    if group.title and group.title not in group.description:
+        return f"{group.title}. {group.description}"
+    return group.description
+
+
 def render_group(name: str, display_name: str, result: GetGroupResult) -> str:
     """The text the model reads for a fetched group."""
     parts = [f"# Group {name}"]
@@ -92,7 +99,7 @@ def render_group(name: str, display_name: str, result: GetGroupResult) -> str:
     if result.groups:
         parts.append(
             "## Groups in this group\nFetch one with get_group.\n"
-            + "\n".join(f"- {group.name}: {group.description}" for group in result.groups)
+            + "\n".join(f"- {group.name}: {_label(group)}" for group in result.groups)
         )
     if result.tools:
         parts.append(
