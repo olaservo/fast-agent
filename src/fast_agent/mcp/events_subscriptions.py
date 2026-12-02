@@ -43,6 +43,7 @@ from fast_agent.mcp.events_extension import (
 )
 from fast_agent.mcp.events_stream import EventStreamOverflowError
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.mcp.tasks_manager import redact_task_id, redact_value
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -59,7 +60,7 @@ MAX_INBOX_ITEMS = 256
 MAX_LIST_PAGES = 100
 DEFAULT_MAX_MODEL_SUBSCRIPTIONS = 8
 
-SubscriptionOrigin: TypeAlias = Literal["user", "declared", "model"]
+SubscriptionOrigin: TypeAlias = Literal["user", "declared", "model", "task"]
 
 _POLL_INTERVAL_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(ms|s|m|h)$")
 _POLL_INTERVAL_UNITS_MS: dict[str, int] = {
@@ -178,6 +179,18 @@ def subscription_key(server_name: str, name: str, arguments: dict[str, Any]) -> 
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
 
 
+@dataclass(frozen=True, slots=True)
+class SubscriptionTask:
+    """The local MCP task a task event source subscription belongs to."""
+
+    handle: str
+    remote_task_id: str = field(repr=False)
+
+    def redact(self, value: Any) -> Any:
+        """Replace the server's task id with the local handle in ``value``."""
+        return redact_value(value, remote_task_id=self.remote_task_id, handle=self.handle)
+
+
 @dataclass
 class EventSubscription:
     server_name: str
@@ -200,11 +213,28 @@ class EventSubscription:
     poll_interval_ms: int | None = None
     """Effective poll interval in milliseconds from the latest poll response."""
     origin: SubscriptionOrigin = "user"
-    """Who created this subscription: user command, declared config, or model tool."""
+    """Who created this subscription: user command, declared config, model tool, or MCP task."""
+    task: SubscriptionTask | None = None
+    """The MCP task whose ``eventSource`` created this subscription."""
 
     @property
     def key(self) -> str:
         return subscription_key(self.server_name, self.name, self.arguments)
+
+    @property
+    def visible_arguments(self) -> dict[str, Any]:
+        """Arguments safe to display, with any server task id replaced by the local handle."""
+        if self.task is None:
+            return dict(self.arguments)
+        return self.task.redact(dict(self.arguments))
+
+    @property
+    def visible_last_error(self) -> str | None:
+        if self.task is None or self.last_error is None:
+            return self.last_error
+        return redact_task_id(
+            self.last_error, remote_task_id=self.task.remote_task_id, handle=self.task.handle
+        )
 
 
 @dataclass(frozen=True)
@@ -215,6 +245,7 @@ class EventInboxItem:
     name: str
     occurrence: EventOccurrence | None = None
     detail: str | None = None
+    task_handle: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +285,8 @@ def format_event_messages(items: list[EventInboxItem]) -> str:
             f'name="{escape(item.name)}" '
             f'subscription="{escape(item.subscription_key)}"'
         )
+        if item.task_handle is not None:
+            attributes += f' task="{escape(item.task_handle)}"'
         if item.kind == "event" and item.occurrence is not None:
             occurrence = item.occurrence
             # Server text must not be able to close the wrapper or add attributes.
@@ -287,6 +320,7 @@ def build_event_prompt_message(items: list[EventInboxItem]) -> PromptMessageExte
                 "name": item.name,
                 "kind": item.kind,
                 "subscription": item.subscription_key,
+                **({"task": item.task_handle} if item.task_handle is not None else {}),
             }
             for item in items
         ],
@@ -372,12 +406,18 @@ class EventSubscriptionManager:
 
         Includes all active subscriptions plus any ``once`` subscription that
         completed after enqueueing an event not yet drained by ``take()``.
+        Task subscriptions are left out: they live only as long as their task.
         """
-        active = [state.subscription for state in self._running.values()]
+        active = [
+            state.subscription
+            for state in self._running.values()
+            if state.subscription.origin != "task"
+        ]
         pending_once = [
             subscription
             for subscription in self._terminated.values()
             if subscription.once
+            and subscription.origin != "task"
             and subscription.status == "completed"
             and self._has_pending_for(subscription.key)
         ]
@@ -526,6 +566,7 @@ class EventSubscriptionManager:
         cursor: str | None = None,
         max_age_ms: int | None = None,
         delivery: SubscriptionDelivery | None = None,
+        task: SubscriptionTask | None = None,
     ) -> EventSubscription:
         """Start a subscription from now, or resume from ``cursor``.
 
@@ -538,6 +579,8 @@ class EventSubscriptionManager:
         When ``cursor`` is provided, the initial poll or stream resumes from that
         cursor and queues any missed events or truncation gap notices.
         ``max_age_ms`` applies to a resumed poll or initial resumed stream.
+        ``task`` ties the subscription to a local MCP task handle and redacts
+        the server's task id from what reaches the model.
         Subscribing again with the same arguments updates the flags and keeps
         the mode unless a different ``delivery`` mode is explicitly requested,
         or a ``model`` call targets a user/declared subscription.
@@ -561,6 +604,7 @@ class EventSubscriptionManager:
             once=once,
             min_poll_ms=min_poll_ms,
             origin=origin,
+            task=task,
         )
         key = subscription.key
 
@@ -739,6 +783,30 @@ class EventSubscriptionManager:
         if state is None:
             return False
         await self._cancel(state)
+        self._refresh_wake_latch()
+        return True
+
+    async def complete(self, key: str, *, final_poll: bool = False) -> bool:
+        """End an active subscription as completed, keeping it listed with its counts.
+
+        ``final_poll`` polls a poll-mode subscription once more first, so events
+        emitted since the last poll are not lost. Returns False when no active
+        subscription has this key.
+        """
+        state = self._running.get(key)
+        if state is None:
+            return False
+        await self._cancel(state)
+        subscription = state.subscription
+        if final_poll and subscription.delivery == "poll":
+            try:
+                await self._poll(state)
+            except Exception as exc:
+                subscription.last_error = str(exc) or type(exc).__name__
+        if self._running.get(key) is state:
+            subscription.status = "completed"
+            self._running.pop(key, None)
+            self._terminated[key] = subscription
         self._refresh_wake_latch()
         return True
 
@@ -1149,6 +1217,17 @@ class EventSubscriptionManager:
         detail: str | None = None,
     ) -> None:
         subscription = state.subscription
+        task = subscription.task
+        if task is not None:
+            if occurrence is not None:
+                occurrence = occurrence.model_copy(
+                    update={
+                        "event_id": task.redact(occurrence.event_id),
+                        "data": task.redact(occurrence.data),
+                    }
+                )
+            if detail is not None:
+                detail = task.redact(detail)
         item = EventInboxItem(
             kind=kind,
             subscription_key=subscription.key,
@@ -1156,6 +1235,7 @@ class EventSubscriptionManager:
             name=subscription.name,
             occurrence=occurrence,
             detail=detail,
+            task_handle=task.handle if task is not None else None,
         )
         self._inbox.append(item)
         if len(self._inbox) > self._max_inbox:
