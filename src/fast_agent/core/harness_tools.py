@@ -75,10 +75,16 @@ def _resource_text(result: ReadResourceResult, *, max_chars: int = 4000) -> str:
         elif text := get_text(content):
             lines.extend((f"[{index}] content", text))
     rendered = "\n".join(lines).strip()
-    return rendered if len(rendered) <= max_chars else rendered[: max_chars - 1] + "…\n[truncated]"
+    if not max_chars or len(rendered) <= max_chars:
+        return rendered
+    return (
+        rendered[: max_chars - 1]
+        + f"…\n[truncated: showed {max_chars - 1} of {len(rendered)} characters;"
+        + " harness_tools.resource_max_chars sets the limit]"
+    )
 
 
-def _resource_content(result: ReadResourceResult) -> list[ContentBlock]:
+def _resource_content(result: ReadResourceResult, *, max_chars: int = 4000) -> list[ContentBlock]:
     """Return images as viewable media and everything else as a bounded text rendering."""
     images: list[ContentBlock] = []
     others: list[TextResourceContents | BlobResourceContents] = []
@@ -96,7 +102,7 @@ def _resource_content(result: ReadResourceResult) -> list[ContentBlock]:
     if not others:
         return images
     rest = result.model_copy(update={"contents": others})
-    return [text_content(_resource_text(rest)), *images]
+    return [text_content(_resource_text(rest, max_chars=max_chars)), *images]
 
 
 async def _read_resource(
@@ -112,7 +118,9 @@ async def _read_resource(
         if isinstance(agent, McpAgent)
         else await agent.get_resource(resource_uri=uri, namespace=server_name)
     )
-    return _resource_content(result)
+    settings = agent.context.config if agent.context is not None else None
+    max_chars = settings.harness_tools.resource_max_chars if settings is not None else 4000
+    return _resource_content(result, max_chars=max_chars)
 
 
 def set_harness_tools(agent: object, enabled: bool | None = None) -> bool:

@@ -56,6 +56,15 @@ class SkillsSettings(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
 
+class HarnessToolsSettings(BaseModel):
+    """Configuration for the built-in harness tools (``get_resource``, ``slash_command``)."""
+
+    resource_max_chars: int = Field(default=4000, ge=0)
+    """Characters of text ``get_resource`` returns before truncating; 0 returns the whole resource. Tool results are still bounded by the model's tool output limit."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class CardsSettings(BaseModel):
     """Configuration for card pack registry selection."""
 
@@ -315,6 +324,9 @@ class Settings(BaseSettings):
 
     skills: SkillsSettings = Field(default_factory=SkillsSettings)
     """Local skills discovery and selection settings."""
+
+    harness_tools: HarnessToolsSettings = Field(default_factory=HarnessToolsSettings)
+    """Built-in harness tool settings."""
 
     cards: CardsSettings = Field(default_factory=CardsSettings)
     """Card pack registry selection settings."""

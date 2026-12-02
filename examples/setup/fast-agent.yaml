@@ -249,8 +249,13 @@ mcp:
     huggingface:
       target: "https://huggingface.co/mcp?login"
       # protocol_mode: auto # auto (default), modern, or legacy
+      # groups: true # negotiate the draft Groups extension (default: true)
       # headers:
       # "Authorization": "Bearer ${ENV_VAR}"
+
+# Built-in harness tools (get_resource, slash_command)
+# harness_tools:
+#   resource_max_chars: 4000 # 0 returns the whole resource
 
 # Skills configuration
 skills:

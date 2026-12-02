@@ -538,3 +538,42 @@ async def test_get_resource_returns_images_as_media_and_slash_command_stays_dire
     assert [tool.name for tool in tools] == [PTC_TOOL_NAME, SLASH_COMMAND_TOOL_NAME]
     assert "async def get_resource(" in (tools[0].description or "")
     await agent.shutdown()
+
+
+class _LongResourceAgent(McpAgent):
+    async def get_resource(
+        self, resource_uri: str, namespace: str | None = None, server_name: str | None = None
+    ) -> ReadResourceResult:
+        del namespace, server_name
+        return ReadResourceResult(
+            contents=[
+                TextResourceContents(uri=resource_uri, mime_type="text/markdown", text="x" * 10_000)
+            ]
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("max_chars", "truncated"), [(4000, True), (0, False)])
+async def test_get_resource_truncates_at_the_configured_length(
+    max_chars: int, truncated: bool
+) -> None:
+    from fast_agent.config.settings import HarnessToolsSettings
+
+    agent = _LongResourceAgent(
+        config=AgentConfig("dev", harness_tools=True),
+        context=Context(
+            config=Settings(harness_tools=HarnessToolsSettings(resource_max_chars=max_chars))
+        ),
+    )
+    assert set_harness_tools(agent, True)
+
+    result = await agent.call_tool(GET_RESOURCE_TOOL_NAME, {"uri": "res://long"})
+    text = get_text(result.content[0]) or ""
+
+    if truncated:
+        assert "[truncated: showed 3999 of" in text
+        assert len(text) < 4200
+    else:
+        assert "truncated" not in text
+        assert "x" * 10_000 in text
+    await agent.shutdown()
