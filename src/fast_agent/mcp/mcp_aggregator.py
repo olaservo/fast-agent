@@ -3048,12 +3048,21 @@ class MCPAggregator(ContextDependent):
         return None
 
     def groups_capable_servers(self) -> list[str]:
-        """Return attached server names that declared the draft Groups extension (cached only)."""
+        """Return attached servers that declared the draft Groups extension and have it enabled here."""
         return [
             server_name
             for server_name in self.server_names
-            if server_supports_groups(self.cached_capabilities(server_name))
+            if self._groups_enabled(server_name)
+            and server_supports_groups(self.cached_capabilities(server_name))
         ]
+
+    def _groups_enabled(self, server_name: str) -> bool:
+        """The server's `groups` setting. Without a config the extension is on, as when advertising."""
+        config = self._attachment_configs.get(server_name)
+        if config is None:
+            registry = self.context.server_registry if self.context else None
+            config = registry.get_server_config(server_name) if registry else None
+        return config is None or config.groups
 
     async def list_groups(self, server_name: str) -> list[Group]:
         """Return a server's top-level groups, fetched with groups/list once per attachment."""

@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 from mcp_types import Resource, ServerCapabilities, TextContent, Tool
 
+from fast_agent.config import MCPServerSettings
 from fast_agent.context import Context
 from fast_agent.mcp.groups_extension import (
     GROUPS_EXTENSION,
@@ -97,6 +98,15 @@ async def test_list_groups_follows_cursors_once_per_attachment() -> None:
         ("demo", "list_groups", None),
         ("demo", "list_groups", {"cursor": "page-2"}),
     ]
+
+
+def test_groups_setting_off_keeps_a_groups_server_out() -> None:
+    aggregator = _aggregator()
+    aggregator._attachment_configs["demo"] = MCPServerSettings(
+        name="demo", transport="http", url="http://127.0.0.1:1/mcp", groups=False
+    )
+
+    assert aggregator.groups_capable_servers() == []
 
 
 @pytest.mark.asyncio
