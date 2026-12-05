@@ -103,7 +103,7 @@ from fast_agent.mcp.skills_extension import (
     ListSkillsResult,
     ReadResourceDirectoryResult,
 )
-from fast_agent.mcp.task_event_sources import TaskEventSourceLinks
+from fast_agent.mcp.task_event_streams import TaskEventStreamLinks, TaskEventStreamsMode
 from fast_agent.mcp.tasks_extension import (
     CancelTaskResult,
     GetTaskResult,
@@ -3096,9 +3096,15 @@ class MCPAggregator(ContextDependent):
             self._tasks = McpTaskManager(
                 self,
                 owner=f"tasks:{id(self)}",
-                event_sources=TaskEventSourceLinks(self),
+                event_streams=TaskEventStreamLinks(self, mode=self._task_event_streams_mode()),
             )
         return self._tasks
+
+    def _task_event_streams_mode(self) -> TaskEventStreamsMode:
+        config = self.context.config
+        if config is not None and config.mcp is not None:
+            return config.mcp.client.task_event_streams
+        return "auto"
 
     def has_tracked_tasks(self) -> bool:
         """Whether this aggregator has any tracked MCP tasks (active or recent)."""

@@ -146,8 +146,9 @@ class MCPClientSettings(BaseModel):
 
     auto_sampling: bool = True
     task_foreground_timeout_seconds: float = Field(default=30.0, gt=0.0)
-    task_event_sources: bool = True
-    """Experimental: subscribe to a task's draft ``eventSource`` via MCP Events."""
+    task_event_streams: Literal["auto", "choice", "off"] = "auto"
+    """Experimental: follow a task's draft ``eventStream``/``eventStreams`` via MCP Events.
+    ``auto`` subscribes to every stream; ``choice`` offers them to the model."""
 
     model_config = ConfigDict(extra="forbid")
 

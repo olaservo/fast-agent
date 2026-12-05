@@ -1,4 +1,4 @@
-"""A stdio MCP server whose tasks name a draft ``eventSource`` (Task Event Sources).
+"""A stdio MCP server whose tasks name a draft ``eventStream`` (Task Event Streams).
 
 ``run_ci`` returns a SEP-2663 task that emits one ``ci.stage_results`` event per
 stage through MCP Events polling, then completes.
@@ -151,9 +151,9 @@ class CiTasks(Extension):
         runner.add_done_callback(_running.discard)
         return task.wire() | {
             "resultType": "task",
-            "eventSource": {
+            "eventStream": {
                 "name": EVENT_NAME,
-                "input": {"taskId": task.task_id},
+                "arguments": {"taskId": task.task_id},
                 "initialCursor": "0",
             },
         }
