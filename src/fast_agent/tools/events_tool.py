@@ -171,7 +171,7 @@ def _serialize_subscription(
         "id": subscription.key,
         "server": server_display_name or subscription.server_name,
         "name": subscription.name,
-        "arguments": dict(subscription.arguments),
+        "arguments": subscription.visible_arguments,
         "wake": subscription.wake,
         "once": subscription.once,
         "every": (
@@ -183,8 +183,10 @@ def _serialize_subscription(
         "status": subscription.status,
         "delivered": subscription.delivered,
     }
+    if subscription.task is not None:
+        entry["task"] = subscription.task.handle
     if subscription.last_error is not None:
-        entry["last_error"] = subscription.last_error
+        entry["last_error"] = subscription.visible_last_error
     return entry
 
 
