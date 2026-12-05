@@ -171,7 +171,7 @@ class EventsPickerItem:
         """Render the single-line list row label."""
         if self.kind == "subscribed" and self.subscription is not None:
             sub = self.subscription
-            args_text = _format_arguments_inline(sub.arguments)
+            args_text = _format_arguments_inline(sub.visible_arguments)
             head = f"● {self.server_name} {self.name}"
             if args_text:
                 head = f"{head} {args_text}"
@@ -194,7 +194,7 @@ class EventsPickerItem:
         if self.subscription is not None:
             fields.append(self.subscription.key)
             if self.subscription.arguments:
-                fields.append(_format_arguments_inline(self.subscription.arguments))
+                fields.append(_format_arguments_inline(self.subscription.visible_arguments))
         lowered = tuple(value.casefold() for value in fields)
         if any(needle in value for value in lowered):
             return True
@@ -223,7 +223,7 @@ def format_event_detail_fragments(item: EventsPickerItem | None) -> StyleAndText
             meta_parts.append(f"every {format_poll_interval(sub.min_poll_ms)}")
         fragments.append(("class:muted", " · ".join(meta_parts) + "\n"))
         if sub.arguments:
-            fragments.append(("", f"Args: {_format_arguments_inline(sub.arguments)}\n"))
+            fragments.append(("", f"Args: {_format_arguments_inline(sub.visible_arguments)}\n"))
 
     descriptor = item.descriptor
     if descriptor is not None:

@@ -580,11 +580,18 @@ class MCPClientConnection:
             try:
                 result = sanitize(await self._request(operation))
             except McpTaskDetached as detached:
+                aggregator = self.callbacks.aggregator
+                event_streams = (
+                    await aggregator.tasks.describe_event_streams(detached.entry)
+                    if aggregator is not None
+                    else []
+                )
                 result = cast(
                     "T",
                     build_detached_tool_result(
                         detached.entry,
                         display_server_name=self.callbacks.display_server_name,
+                        event_streams=event_streams,
                     ),
                 )
             except McpTaskExecutionError as task_err:

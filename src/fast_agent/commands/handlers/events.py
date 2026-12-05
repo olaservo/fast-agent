@@ -377,14 +377,17 @@ def _render_status(aggregator: _EventsAggregator) -> str:
     for subscription in subscriptions:
         status = subscription.status
         if subscription.last_error:
-            status = f"{status}: {subscription.last_error}"
+            status = f"{status}: {subscription.visible_last_error}"
         elif (
             subscription.status == "active"
             and subscription.delivery == "push"
             and not manager.is_push_stream_open(subscription.key)
         ):
             status = "active (reconnecting)"
-        arguments = json.dumps(subscription.arguments, sort_keys=True)
+        arguments = json.dumps(subscription.visible_arguments, sort_keys=True)
+        origin = subscription.origin
+        if subscription.task is not None:
+            origin = f"task {subscription.task.handle}"
         if subscription.delivery == "push":
             poll_text = "-"
         elif subscription.poll_interval_ms is not None:
@@ -406,7 +409,7 @@ def _render_status(aggregator: _EventsAggregator) -> str:
             f"| {escape_markdown_table_cell(markdown_code_span(arguments))} "
             f"| {subscription.delivery} "
             f"| {'yes' if subscription.wake else 'no'} "
-            f"| {escape_markdown_table_cell(subscription.origin)} "
+            f"| {escape_markdown_table_cell(origin)} "
             f"| {escape_markdown_table_cell(poll_text)} "
             f"| {escape_markdown_table_cell(status)} "
             f"| {subscription.delivered} |"

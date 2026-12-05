@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -21,9 +22,9 @@ if TYPE_CHECKING:
 TASKS_TOOL_NAME: Final = "tasks"
 TASKS_TOOL_METADATA: Final[dict[str, Any]] = {"fast_agent": {"builtin": "harness"}}
 
-_VALID_ACTIONS: Final = frozenset({"list", "status", "wait", "cancel", "wake"})
+_VALID_ACTIONS: Final = frozenset({"list", "status", "wait", "cancel", "wake", "subscribe"})
 
-_TASKS_TOOL_DESCRIPTION: Final = (
+_TASKS_TOOL_DESCRIPTION_ACTIONS: Final = (
     "Inspect, wait on, cancel, or configure wake notifications for detached MCP tasks "
     "(SEP-2663).\n"
     "Actions:\n"
@@ -34,6 +35,12 @@ _TASKS_TOOL_DESCRIPTION: Final = (
     "when another background update, such as an event or another task, arrives.\n"
     "- `cancel`: cooperatively cancel `task_id`.\n"
     "- `wake`: toggle automatic idle-prompt wakeups for `task_id` (`wake: true|false`).\n"
+)
+_TASKS_TOOL_DESCRIPTION_SUBSCRIBE: Final = (
+    "- `subscribe`: subscribe to the event stream named `stream` that `task_id` offers. "
+    "Its events arrive like other background updates.\n"
+)
+_TASKS_TOOL_DESCRIPTION_FOOTER: Final = (
     'Detached tasks also deliver `<mcp-task task="...">` blocks automatically when they finish '
     "or require input."
 )
@@ -68,6 +75,18 @@ _TASKS_INPUT_SCHEMA: Final[dict[str, Any]] = {
 }
 
 
+def _input_schema(*, subscribe: bool) -> dict[str, Any]:
+    if not subscribe:
+        return _TASKS_INPUT_SCHEMA
+    schema = copy.deepcopy(_TASKS_INPUT_SCHEMA)
+    schema["properties"]["action"]["enum"].append("subscribe")
+    schema["properties"]["stream"] = {
+        "type": "string",
+        "description": "Event stream name (required for action='subscribe').",
+    }
+    return schema
+
+
 class TasksAggregatorProtocol(Protocol):
     """Minimal aggregator surface required by ``execute_tasks_tool``."""
 
@@ -95,7 +114,9 @@ class TasksToolRuntime:
 
     @property
     def tools(self) -> list[Tool]:
-        return [build_tasks_tool()] if self._enabled() else []
+        if not self._enabled():
+            return []
+        return [build_tasks_tool(subscribe=self.aggregator.tasks.event_streams_mode == "choice")]
 
     def owns_tool(self, name: str) -> bool:
         return name == TASKS_TOOL_NAME and self._enabled()
@@ -105,12 +126,18 @@ class TasksToolRuntime:
         return await execute_tasks_tool(self.aggregator, arguments)
 
 
-def build_tasks_tool() -> Tool:
-    """Build the static, prompt-cache-friendly built-in ``tasks`` MCP tool."""
+def build_tasks_tool(*, subscribe: bool = False) -> Tool:
+    """Build the static, prompt-cache-friendly built-in ``tasks`` MCP tool.
+
+    ``subscribe`` adds the action for task event streams offered in ``choice`` mode.
+    """
+    description = _TASKS_TOOL_DESCRIPTION_ACTIONS
+    if subscribe:
+        description += _TASKS_TOOL_DESCRIPTION_SUBSCRIBE
     return Tool(
         name=TASKS_TOOL_NAME,
-        description=_TASKS_TOOL_DESCRIPTION,
-        input_schema=_TASKS_INPUT_SCHEMA,
+        description=description + _TASKS_TOOL_DESCRIPTION_FOOTER,
+        input_schema=_input_schema(subscribe=subscribe),
         meta=TASKS_TOOL_METADATA,
     )
 
@@ -319,6 +346,18 @@ async def execute_tasks_tool(
                     f"Cancellation requested for task '{entry.handle}' (current status: {entry.status})."
                 )
             return _ok_result(serialized)
+        if action == "subscribe":
+            stream = payload.get("stream")
+            if not isinstance(stream, str) or not stream.strip():
+                raise ValueError("Parameter 'stream' is required and must be a non-empty string.")
+            subscription = await manager.subscribe_event_stream(task_id, stream.strip())
+            return _ok_result(
+                {
+                    "task_id": task_id,
+                    "stream": subscription.name,
+                    "subscription_status": subscription.status,
+                }
+            )
         # action == "wake"
         raw_wake = payload.get("wake")
         if not isinstance(raw_wake, bool):
