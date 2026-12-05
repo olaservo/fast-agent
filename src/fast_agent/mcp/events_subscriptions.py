@@ -215,7 +215,7 @@ class EventSubscription:
     origin: SubscriptionOrigin = "user"
     """Who created this subscription: user command, declared config, model tool, or MCP task."""
     task: SubscriptionTask | None = None
-    """The MCP task whose ``eventSource`` created this subscription."""
+    """The MCP task whose ``eventStream`` created this subscription."""
 
     @property
     def key(self) -> str:
@@ -713,7 +713,7 @@ class EventSubscriptionManager:
             )
             self._running[key] = state
             delivered_now = self._accept(state, result)
-            if state.subscription.once and delivered_now > 0:
+            if result.terminated or (state.subscription.once and delivered_now > 0):
                 self._complete_once(state)
             else:
                 self._start(state, self._next_delay_ms(state.subscription, result))
@@ -1024,7 +1024,7 @@ class EventSubscriptionManager:
         )
         subscription.last_error = None
         delivered_now = self._accept(state, result)
-        if subscription.once and delivered_now > 0:
+        if result.terminated or (subscription.once and delivered_now > 0):
             self._complete_once(state)
         return self._next_delay_ms(subscription, result)
 
@@ -1139,6 +1139,7 @@ class EventSubscriptionManager:
         return True
 
     def _complete_once(self, state: _Running) -> None:
+        """End the subscription cleanly: after a ``once`` arrival, or when the server ends it."""
         subscription = state.subscription
         subscription.status = "completed"
         subscription.last_error = None

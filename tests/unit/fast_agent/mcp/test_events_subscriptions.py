@@ -593,6 +593,27 @@ async def test_once_subscription_delivers_first_event_and_completes_cleanly() ->
     await manager.aclose()
 
 
+@pytest.mark.asyncio
+async def test_terminated_poll_delivers_its_events_and_completes_cleanly() -> None:
+    poller = _Poller(
+        [
+            PollEventsResult(cursor="c0", next_poll_ms=1_000),
+            PollEventsResult(events=[_occurrence("COMPLETED")], cursor="c1", terminated=True),
+            PollEventsResult(events=[_occurrence("AFTER")], cursor="c2", next_poll_ms=1_000),
+        ]
+    )
+    manager = _manager(poller, _Sleeps())
+
+    subscription = await manager.subscribe("demo", EVENT, ARGS, wake=True)
+    await _until(lambda: subscription.status != "active")
+
+    assert subscription.status == "completed"
+    assert subscription.last_error is None
+    assert len(poller.script) == 1
+    assert [item.kind for item in manager.take()] == ["event"]
+    await manager.aclose()
+
+
 def test_parse_poll_interval_ms_and_format() -> None:
     assert parse_poll_interval_ms("500ms") == 500
     assert parse_poll_interval_ms("30s") == 30_000
