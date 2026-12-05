@@ -12,7 +12,7 @@ from fast_agent.mcp.groups_extension import (
     ListGroupsResult,
     server_supports_groups,
 )
-from fast_agent.mcp.mcp_aggregator import MCPAggregator
+from fast_agent.mcp.mcp_aggregator import MCPAggregator, NamespacedTool
 from fast_agent.tools.groups_tool import (
     GET_GROUP_TOOL_NAME,
     build_get_group_tool,
@@ -119,6 +119,22 @@ async def test_get_group_registers_a_shared_scoped_tool_once() -> None:
     namespaced = [tool.namespaced_tool_name for tool in aggregator._server_to_tool_map["demo"]]
     assert namespaced == ["demo__create_event"]
     assert aggregator._namespaced_tool_map["demo__create_event"].tool == _CALENDAR
+
+
+@pytest.mark.asyncio
+async def test_forget_disclosed_tools_drops_only_what_get_group_added() -> None:
+    aggregator = _aggregator()
+    listed = Tool(name="ping", description="Listed by tools/list.", input_schema={"type": "object"})
+    ping = NamespacedTool(tool=listed, server_name="demo", namespaced_tool_name="demo__ping")
+    aggregator._server_to_tool_map["demo"] = [ping]
+    aggregator._namespaced_tool_map["demo__ping"] = ping
+
+    await aggregator.get_group("demo", "calendar")
+    aggregator.forget_disclosed_tools()
+
+    assert [t.namespaced_tool_name for t in aggregator._server_to_tool_map["demo"]] == ["demo__ping"]
+    assert "demo__create_event" not in aggregator._namespaced_tool_map
+    assert aggregator._disclosed_tools == {}
 
 
 @pytest.mark.asyncio

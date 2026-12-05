@@ -553,6 +553,8 @@ class MCPAggregator(ContextDependent):
         # Draft Groups extension: each server's groups/list, and the scoped tools groups/get disclosed
         self._top_groups: dict[str, list[Group]] = {}
         self._disclosed_tools: dict[str, dict[str, NamespacedTool]] = {}
+        # The namespaced names groups/get added to the tool list, so a cleared conversation can drop them again
+        self._disclosure_added: dict[str, set[str]] = {}
 
         # Cache for prompt objects, maps server_name -> list of prompt objects
         self._prompt_cache: dict[str, list[Prompt]] = {}
@@ -1260,6 +1262,7 @@ class MCPAggregator(ContextDependent):
                 self._server_to_tool_map[server_name] = discovery.tools
                 self._top_groups.pop(server_name, None)
                 self._disclosed_tools.pop(server_name, None)
+                self._disclosure_added.pop(server_name, None)
                 for tool in discovery.tools:
                     self._namespaced_tool_map[tool.namespaced_tool_name] = tool
                 self._prompt_cache[server_name] = discovery.prompts
@@ -1349,6 +1352,7 @@ class MCPAggregator(ContextDependent):
                     self._namespaced_tool_map.pop(namespaced.namespaced_tool_name, None)
                 self._top_groups.pop(server_name, None)
                 self._disclosed_tools.pop(server_name, None)
+                self._disclosure_added.pop(server_name, None)
             async with self._prompt_cache_lock:
                 self._prompt_cache.pop(server_name, None)
             self._mcp_skill_registries.pop(server_name, None)
@@ -1444,6 +1448,7 @@ class MCPAggregator(ContextDependent):
                 self._namespaced_tool_map.pop(namespaced_tool.namespaced_tool_name, None)
             self._top_groups.pop(server_name, None)
             self._disclosed_tools.pop(server_name, None)
+            self._disclosure_added.pop(server_name, None)
 
         async with self._prompt_cache_lock:
             self._prompt_cache.pop(server_name, None)
@@ -3111,7 +3116,23 @@ class MCPAggregator(ContextDependent):
                     if namespaced.namespaced_tool_name not in self._namespaced_tool_map:
                         listed.append(namespaced)
                         self._namespaced_tool_map[namespaced.namespaced_tool_name] = namespaced
+                        self._disclosure_added.setdefault(server_name, set()).add(
+                            namespaced.namespaced_tool_name
+                        )
         return result
+
+    def forget_disclosed_tools(self) -> None:
+        """Drop the tools groups/get disclosed, so a new conversation starts from the top groups."""
+        for server_name, added in self._disclosure_added.items():
+            self._server_to_tool_map[server_name] = [
+                tool
+                for tool in self._server_to_tool_map.get(server_name, [])
+                if tool.namespaced_tool_name not in added
+            ]
+            for name in added:
+                self._namespaced_tool_map.pop(name, None)
+        self._disclosure_added.clear()
+        self._disclosed_tools.clear()
 
     def events_capable_servers(self) -> frozenset[str]:
         """Return attached server display names that declared MCP Events support (cached only)."""

@@ -2405,6 +2405,7 @@ class McpAgent(ABC, ToolAgent):
     def clear(self, *, clear_prompts: bool = False) -> None:
         super().clear(clear_prompts=clear_prompts)
         self._ptc.reset_conversation()
+        self._aggregator.forget_disclosed_tools()
         self._codex_web_search.history_loaded(None)
 
     def load_message_history(
