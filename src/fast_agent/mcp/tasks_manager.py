@@ -120,6 +120,56 @@ def use_interactive_task_detach(aggregator: object | None) -> Generator[None]:
         _interactive_detach_aggregator.reset(token)
 
 
+declare_tasks_extension: ContextVar[bool] = ContextVar(
+    "fast_agent_declare_tasks_extension", default=True
+)
+
+
+@contextmanager
+def use_tasks_declaration(enabled: bool) -> Generator[None]:
+    """Declare, or leave out, the tasks extension on tool calls made in this context."""
+    token = declare_tasks_extension.set(enabled)
+    try:
+        yield
+    finally:
+        declare_tasks_extension.reset(token)
+
+
+def _install_tasks_declaration_filter() -> None:
+    """Wrap the SDK's per-request stamp so a tools/call can omit the tasks extension."""
+    from mcp.client import session as sdk_session
+
+    original = sdk_session._make_modern_stamp
+    if getattr(original, "fast_agent_filtered", False):
+        return
+
+    def make_stamp(*args: Any, **kwargs: Any) -> Any:
+        stamp = original(*args, **kwargs)
+
+        def filtered(data: dict[str, Any], opts: Any) -> None:
+            stamp(data, opts)
+            if declare_tasks_extension.get() or data.get("method") != "tools/call":
+                return
+            meta = data["params"]["_meta"]
+            capabilities = dict(meta.get(sdk_session.CLIENT_CAPABILITIES_META_KEY) or {})
+            extensions = {
+                k: v for k, v in (capabilities.get("extensions") or {}).items() if k != TASKS_EXTENSION
+            }
+            if extensions:
+                capabilities["extensions"] = extensions
+            else:
+                capabilities.pop("extensions", None)
+            meta[sdk_session.CLIENT_CAPABILITIES_META_KEY] = capabilities
+
+        return filtered
+
+    make_stamp.fast_agent_filtered = True  # type: ignore[attr-defined]
+    sdk_session._make_modern_stamp = make_stamp
+
+
+_install_tasks_declaration_filter()
+
+
 @contextmanager
 def use_mcp_task_call_mode(mode: TaskCallMode) -> Generator[None]:
     """Temporarily select MCP task resolution mode ('detach_on_timeout' or 'wait_until_terminal')."""

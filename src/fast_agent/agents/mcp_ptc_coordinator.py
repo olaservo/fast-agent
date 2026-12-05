@@ -31,7 +31,7 @@ from fast_agent.llm.model_database import ModelParameters
 from fast_agent.llm.resolved_model import ResolvedModelSpec
 from fast_agent.mcp.common import get_server_name, is_namespaced_name
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
-from fast_agent.mcp.tasks_manager import use_mcp_task_call_mode
+from fast_agent.mcp.tasks_manager import use_mcp_task_call_mode, use_tasks_declaration
 from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
 from fast_agent.mcp.tool_result_spool import store_tool_result
 from fast_agent.ptc import PTC_TOOL_NAME, ProgrammaticToolRuntime
@@ -787,6 +787,12 @@ class McpPtcCoordinator:
         display = self._display_provider()
         transcript = display.ptc_tool_display(self._name)
 
+        nested_tasks = (
+            self._context.config.ptc.nested_tasks
+            if self._context is not None and self._context.config is not None
+            else "wait"
+        )
+
         async def dispatch(
             nested_name: str, nested_arguments: dict[str, Any], call_id: str
         ) -> CallToolResult:
@@ -794,7 +800,10 @@ class McpPtcCoordinator:
             tool = catalog.tools.get(nested_name)
             with (
                 acp_tool_call_context(parent_tool_call_id=acp_call_id),
-                use_mcp_task_call_mode("wait_until_terminal"),
+                use_mcp_task_call_mode(
+                    "detach_on_timeout" if nested_tasks == "detach" else "wait_until_terminal"
+                ),
+                use_tasks_declaration(nested_tasks != "off"),
             ):
                 if (
                     transcript is not None
