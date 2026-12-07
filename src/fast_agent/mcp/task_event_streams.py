@@ -50,6 +50,7 @@ class TaskEventStreamLinks:
         self._host = host
         self.mode: TaskEventStreamsMode = mode
         self._subs: dict[_StreamKey, EventSubscription] = {}
+        self._links: dict[str, SubscriptionTask] = {}
         self._subscribing: dict[_StreamKey, asyncio.Task[EventSubscription | None]] = {}
         self._finished: set[str] = set()
         self._dropped: set[str] = set()
@@ -139,6 +140,7 @@ class TaskEventStreamLinks:
         self, entry: TaskEntry, stream: TaskEventStream, cursor: str | None
     ) -> EventSubscription | None:
         handle = entry.handle
+        link = SubscriptionTask(handle, entry.remote_task_id)
         try:
             subscription = await self._host.events.subscribe(
                 entry.server_name,
@@ -147,7 +149,7 @@ class TaskEventStreamLinks:
                 wake=True,
                 origin="task",
                 cursor=cursor,
-                task=SubscriptionTask(handle, entry.remote_task_id),
+                task=link,
             )
         finally:
             self._subscribing.pop((handle, stream.name), None)
@@ -155,15 +157,24 @@ class TaskEventStreamLinks:
             if dropped and not self._has_pending(handle):
                 self._dropped.discard(handle)
         if dropped:
-            await self._host.events.unsubscribe(subscription.key)
+            await self._unsubscribe(handle, subscription.key)
             return None
         self._subs[(handle, stream.name)] = subscription
+        self._links[handle] = link
+        owner = subscription.task
+        if subscription.origin == "task" and owner is not None and not self._follows(owner.handle):
+            # The task that owned it no longer follows it, so this one carries it on.
+            subscription.task = link
         if handle in self._finished:
-            await self._host.events.complete(subscription.key, final_poll=True)
+            await self._complete(handle, subscription.key)
         return subscription
 
     def _has_pending(self, handle: str) -> bool:
         return any(key[0] == handle for key in self._subscribing)
+
+    def _follows(self, handle: str) -> bool:
+        """Whether ``handle``'s task still runs and follows a stream."""
+        return handle not in self._finished and any(key[0] == handle for key in self._subs)
 
     def finish(self, handle: str) -> None:
         """End ``handle``'s subscriptions after its task reached a terminal status."""
@@ -174,15 +185,46 @@ class TaskEventStreamLinks:
             return
         self._finished.add(handle)
         for subscription in subscriptions:
-            self._spawn(self._host.events.complete(subscription.key, final_poll=True))
+            self._spawn(self._complete(handle, subscription.key))
 
     def drop(self, handle: str) -> None:
         """Remove ``handle``'s subscriptions after its task entry was removed."""
         self._finished.discard(handle)
+        self._links.pop(handle, None)
         if self._has_pending(handle):
             self._dropped.add(handle)
         for key in [key for key in self._subs if key[0] == handle]:
-            self._spawn(self._host.events.unsubscribe(self._subs.pop(key).key))
+            self._spawn(self._unsubscribe(handle, self._subs.pop(key).key))
+
+    def _task_owned(self, key: str) -> bool:
+        """Whether ``key`` is still a task subscription, not one the user or model made."""
+        subscription = self._host.events.subscription(key)
+        return subscription is not None and subscription.origin == "task"
+
+    def _release(self, handle: str, key: str) -> bool:
+        """Whether ``handle`` may end subscription ``key``.
+
+        Only the task that owns a subscription ends it. When another running
+        task follows the same stream, the subscription passes to that task.
+        """
+        subscription = self._host.events.subscription(key)
+        if subscription is None or subscription.origin != "task":
+            return False
+        if subscription.task is None or subscription.task.handle != handle:
+            return False
+        for (other, _), followed in self._subs.items():
+            if other != handle and followed.key == key and self._follows(other):
+                subscription.task = self._links[other]
+                return False
+        return True
+
+    async def _complete(self, handle: str, key: str) -> None:
+        if self._release(handle, key):
+            await self._host.events.complete(key, final_poll=True, task_handle=handle)
+
+    async def _unsubscribe(self, handle: str, key: str) -> None:
+        if self._release(handle, key):
+            await self._host.events.unsubscribe(key)
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -194,7 +236,8 @@ class TaskEventStreamLinks:
         keys = [subscription.key for subscription in self._subs.values()]
         await self.aclose()
         for key in keys:
-            await self._host.events.unsubscribe(key)
+            if self._task_owned(key):
+                await self._host.events.unsubscribe(key)
 
     async def aclose(self) -> None:
         pending = [*self._subscribing.values(), *self._background]
@@ -204,6 +247,7 @@ class TaskEventStreamLinks:
             await asyncio.gather(*pending, return_exceptions=True)
         self._subscribing.clear()
         self._subs.clear()
+        self._links.clear()
         self._finished.clear()
         self._dropped.clear()
 

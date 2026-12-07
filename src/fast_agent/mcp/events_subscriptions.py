@@ -237,6 +237,13 @@ class EventSubscription:
         )
 
 
+def _take_over(subscription: EventSubscription, origin: SubscriptionOrigin) -> None:
+    """Give a model or task subscription to the user, config or model that subscribed again."""
+    if subscription.origin in ("model", "task") and origin not in (subscription.origin, "task"):
+        subscription.origin = origin
+        subscription.task = None
+
+
 @dataclass(frozen=True)
 class EventInboxItem:
     kind: Literal["event", "gap", "terminated"]
@@ -584,6 +591,8 @@ class EventSubscriptionManager:
         Subscribing again with the same arguments updates the flags and keeps
         the mode unless a different ``delivery`` mode is explicitly requested,
         or a ``model`` call targets a user/declared subscription.
+        A ``task`` call leaves a running subscription as it is, and any other
+        call takes a task subscription over, so it outlives the task.
 
         Raises ``ValueError`` when the server does not offer the event type in
         that mode, when arguments/limits are invalid, or when a model call
@@ -613,25 +622,14 @@ class EventSubscriptionManager:
             switching_mode = False
             request_cursor = cursor
             if existing is not None:
-                if origin == "model" and existing.subscription.origin != "model":
+                if origin == "task":
+                    return existing.subscription
+                if origin == "model" and existing.subscription.origin not in ("model", "task"):
                     raise ValueError(
                         f"Cannot modify {existing.subscription.origin}-owned subscription '{key}'"
                     )
-                if cursor is None and (
-                    delivery is None or delivery == existing.subscription.delivery
-                ):
-                    existing.subscription.wake = wake
-                    existing.subscription.once = once
-                    existing.subscription.min_poll_ms = min_poll_ms
-                    if existing.subscription.origin == "model" and origin != "model":
-                        existing.subscription.origin = origin
-                    self._refresh_wake_latch()
-                    return existing.subscription
-                if cursor is None:
-                    switching_mode = True
-                    request_cursor = existing.subscription.cursor
 
-            if origin == "model" and existing is None:
+            if origin == "model" and (existing is None or existing.subscription.origin == "task"):
                 active_model = sum(
                     1 for state in self._running.values() if state.subscription.origin == "model"
                 )
@@ -639,6 +637,20 @@ class EventSubscriptionManager:
                     raise ValueError(
                         f"Model subscription limit reached ({self._max_model_subscriptions})"
                     )
+
+            if existing is not None:
+                if cursor is None and (
+                    delivery is None or delivery == existing.subscription.delivery
+                ):
+                    existing.subscription.wake = wake
+                    existing.subscription.once = once
+                    existing.subscription.min_poll_ms = min_poll_ms
+                    _take_over(existing.subscription, origin)
+                    self._refresh_wake_latch()
+                    return existing.subscription
+                if cursor is None:
+                    switching_mode = True
+                    request_cursor = existing.subscription.cursor
 
             descriptor = await self._find_event_type(server_name, name)
             if descriptor is None:
@@ -741,8 +753,7 @@ class EventSubscriptionManager:
             sub.last_error = None
             if delivery == "push":
                 sub.poll_interval_ms = None
-            if sub.origin == "model" and fresh.origin != "model":
-                sub.origin = fresh.origin
+            _take_over(sub, fresh.origin)
             return existing
         fresh.delivery = delivery
         await self._replace(key, existing)
@@ -786,29 +797,40 @@ class EventSubscriptionManager:
         self._refresh_wake_latch()
         return True
 
-    async def complete(self, key: str, *, final_poll: bool = False) -> bool:
+    async def complete(
+        self, key: str, *, final_poll: bool = False, task_handle: str | None = None
+    ) -> bool:
         """End an active subscription as completed, keeping it listed with its counts.
 
         ``final_poll`` polls a poll-mode subscription once more first, so events
-        emitted since the last poll are not lost. Returns False when no active
-        subscription has this key.
+        emitted since the last poll are not lost. ``task_handle`` ends it only
+        while that task owns it. A subscribe made meanwhile waits for this to return.
+        Returns False when no active subscription has this key, or that task
+        does not own it.
         """
-        state = self._running.get(key)
-        if state is None:
-            return False
-        await self._cancel(state)
-        subscription = state.subscription
-        if final_poll and subscription.delivery == "poll":
-            try:
-                await self._poll(state)
-            except Exception as exc:
-                subscription.last_error = str(exc) or type(exc).__name__
-        if self._running.get(key) is state:
-            subscription.status = "completed"
-            self._running.pop(key, None)
-            self._terminated[key] = subscription
-        self._refresh_wake_latch()
-        return True
+        async with self._subscribe_lock:
+            state = self._running.get(key)
+            if state is None:
+                return False
+            subscription = state.subscription
+            if task_handle is not None and (
+                subscription.origin != "task"
+                or subscription.task is None
+                or subscription.task.handle != task_handle
+            ):
+                return False
+            await self._cancel(state)
+            if final_poll and subscription.delivery == "poll":
+                try:
+                    await self._poll(state)
+                except Exception as exc:
+                    subscription.last_error = str(exc) or type(exc).__name__
+            if self._running.get(key) is state:
+                subscription.status = "completed"
+                self._running.pop(key, None)
+                self._terminated[key] = subscription
+            self._refresh_wake_latch()
+            return True
 
     async def unsubscribe_server(self, server_name: str) -> int:
         """Unsubscribe all subscriptions for ``server_name`` and clear its descriptor cache."""

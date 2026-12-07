@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 REMOTE_ID = "tsk_secret_bearer_42"
+OTHER_ID = "tsk_other_bearer_7"
 EVENT = "ci.stage_results"
 METRICS = "ci.metrics"
 DESCRIPTIONS = {EVENT: "Every stage result.", METRICS: "Only metric lines."}
@@ -112,6 +113,7 @@ class _EventsServer:
         self.queued: dict[str, list[EventOccurrence]] = {}
         self.terminate: set[str] = set()
         self.fail_with: Exception | None = None
+        self.hold: asyncio.Event | None = None
         self.list_calls = 0
 
     async def list_events(self, server_name: str, cursor: str | None = None) -> ListEventsResult:
@@ -138,6 +140,8 @@ class _EventsServer:
         if self.fail_with is not None:
             raise self.fail_with
         self.polls.append((name, arguments, cursor))
+        if self.hold is not None:
+            await self.hold.wait()
         events = self.queued.pop(name, [])
         return PollEventsResult(
             events=events,
@@ -238,9 +242,9 @@ class _Host:
         await self.events.aclose()
 
 
-def _completed_result() -> CompletedTaskResult:
+def _completed_result(task_id: str = REMOTE_ID) -> CompletedTaskResult:
     return CompletedTaskResult(
-        taskId=REMOTE_ID,
+        taskId=task_id,
         status="completed",
         createdAt=_now(),
         lastUpdatedAt=_now(),
@@ -347,15 +351,15 @@ async def test_auto_mode_subscribes_to_every_offered_stream() -> None:
         await host.aclose()
 
 
-def _terminal_response(status: str) -> GetTaskResult | Exception:
+def _terminal_response(status: str, task_id: str = REMOTE_ID) -> GetTaskResult | Exception:
     common: dict[str, Any] = {
-        "taskId": REMOTE_ID,
+        "taskId": task_id,
         "createdAt": _now(),
         "lastUpdatedAt": _now(),
         "ttlMs": 600_000,
     }
     if status == "completed":
-        return _completed_result()
+        return _completed_result(task_id)
     if status == "failed":
         return FailedTaskResult(
             status="failed", error=ErrorData(code=INTERNAL_ERROR, message="boom"), **common
@@ -596,5 +600,157 @@ async def test_task_reset_removes_task_subscriptions() -> None:
         await host.tasks.reset()
         assert host.events.subscriptions() == []
         assert host.key() is None
+    finally:
+        await host.aclose()
+
+
+async def _end_task(host: _Host, entry: Any) -> None:
+    host.requests.responses.append(_terminal_response("completed", entry.remote_task_id))
+    host.tasks.start_background_watcher(entry.handle)
+    await _until(lambda: entry.is_terminal)
+    await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["user", "model"])
+async def test_ending_a_task_keeps_a_subscription_made_before_it(origin: Any) -> None:
+    host = _Host()
+    try:
+        mine = await host.events.subscribe(
+            "ci", EVENT, {"taskId": REMOTE_ID}, origin=origin, min_poll_ms=5_000
+        )
+        entry = _register(host, eventStream=_stream(initialCursor="0"))
+        await _until(lambda: host.key() is not None)
+
+        assert host.events.subscription(mine.key) is mine
+        assert (mine.origin, mine.wake, mine.min_poll_ms, mine.cursor) == (
+            origin,
+            False,
+            5_000,
+            "c1",
+        )
+        assert [poll[2] for poll in host.server.polls] == [None]
+
+        await _end_task(host, entry)
+        assert host.tasks.clear_terminal() == 1
+        await asyncio.sleep(0.01)
+        assert host.events.subscription(mine.key) is mine
+        assert mine.status == "active"
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["user", "model"])
+async def test_ending_a_task_keeps_a_subscription_made_after_it(origin: Any) -> None:
+    host = _Host()
+    try:
+        entry = _register(host, eventStream=_stream())
+        await _until(lambda: host.key() is not None)
+
+        mine = await host.events.subscribe(
+            "ci", EVENT, {"taskId": REMOTE_ID}, origin=origin, min_poll_ms=5_000
+        )
+        assert mine.key == host.key()
+        assert (mine.origin, mine.wake, mine.min_poll_ms, mine.task) == (
+            origin,
+            False,
+            5_000,
+            None,
+        )
+
+        await _end_task(host, entry)
+        assert host.tasks.clear_terminal() == 1
+        await asyncio.sleep(0.01)
+        assert host.events.subscription(mine.key) is mine
+        assert mine.status == "active"
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_cursor", [None, "0"])
+async def test_two_tasks_on_one_stream_share_it_until_the_last_one_ends(
+    initial_cursor: str | None,
+) -> None:
+    host = _Host()
+    cursor = {} if initial_cursor is None else {"initialCursor": initial_cursor}
+    try:
+        first = _register(host, eventStream=_stream(**cursor))
+        await _until(lambda: host.key() is not None)
+        key = host.key()
+        assert key is not None
+        shared = host.events.subscription(key)
+        assert shared is not None
+        host.server.queued[EVENT] = [_occurrence("build")]
+        host.events.poll_now(key)
+        await _until(lambda: host.events.pending_count == 1)
+
+        second = _register(host, taskId=OTHER_ID, eventStream=_stream(**cursor))
+        await _until(lambda: host.key(handle=second.handle) is not None)
+        assert host.key(handle=second.handle) == key
+        assert host.events.subscription(key) is shared
+        assert host.events.pending_count == 1
+        assert shared.task is not None and shared.task.handle == first.handle
+
+        await _end_task(host, first)
+        assert host.tasks.clear_terminal() == 1
+        await asyncio.sleep(0.01)
+        assert host.events.subscription(key) is shared
+        assert shared.status == "active"
+        assert shared.task is not None and shared.task.handle == second.handle
+
+        await _end_task(host, second)
+        await _until(lambda: shared.status == "completed")
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_task_ending_leaves_another_tasks_subscription_to_the_same_stream() -> None:
+    host = _Host()
+    try:
+        first = _register(host, eventStream=_stream())
+        await _until(lambda: host.key() is not None)
+        key = host.key()
+        assert key is not None
+        second = _register(host, taskId=OTHER_ID, eventStream=_stream())
+        await _until(lambda: host.key(handle=second.handle) is not None)
+        subscription = host.events.subscription(key)
+        assert subscription is not None
+
+        await _end_task(host, second)
+        assert host.tasks.clear_terminal() == 1
+        await asyncio.sleep(0.01)
+        assert subscription.status == "active"
+        assert subscription.task is not None and subscription.task.handle == first.handle
+    finally:
+        await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_subscribing_during_a_tasks_final_poll_keeps_the_new_subscription() -> None:
+    host = _Host()
+    try:
+        entry = _register(host, eventStream=_stream())
+        await _until(lambda: host.key() is not None)
+        key = host.key()
+        assert key is not None
+
+        host.server.hold = asyncio.Event()
+        host.requests.responses.append(_terminal_response("completed"))
+        host.tasks.start_background_watcher(entry.handle)
+        # The task's final poll is waiting on the server.
+        await _until(lambda: len(host.server.polls) == 2)
+        subscribing = asyncio.create_task(
+            host.events.subscribe("ci", EVENT, {"taskId": REMOTE_ID}, origin="user")
+        )
+        await asyncio.sleep(0.01)
+        host.server.hold.set()
+        mine = await subscribing
+        await asyncio.sleep(0.01)
+
+        assert host.events.subscription(key) is mine
+        assert (mine.origin, mine.task, mine.status) == ("user", None, "active")
     finally:
         await host.aclose()

@@ -24,7 +24,7 @@ When a task carries streams and the same server supports [MCP Events](events.md)
 
 If a `tasks/get` result names a stream that has no live subscription, for example after a restart or after the subscription failed, `fast-agent` subscribes again from its last cursor, or from `initialCursor` when it has none. A poll result with `terminated: true` (experimental) ends the subscription normally, and it is not resubscribed.
 
-When the task reaches a terminal status (completed, failed, cancelled or expired), each subscription is polled once more and then marked completed. It is removed when the task is cleared from local history. `/events` and `events(action="status")` list it with the task handle, and the server's `taskId` is replaced by the handle in arguments, event ids and payloads. Task subscriptions are not saved in session snapshots.
+When the task reaches a terminal status (completed, failed, cancelled or expired), each subscription is polled once more and then marked completed. It is removed when the task is cleared from local history. `/events` and `events(action="status")` list it with the task handle, and the server's `taskId` is replaced by the handle in arguments, event ids and payloads. Task subscriptions are not saved in session snapshots. A subscription the user or the model also made to the same stream, before or after the task, stays theirs and is left running when the task ends. Two tasks that offer the same stream with the same arguments share one subscription, which ends when the last of them ends.
 
 If the server lacks Events or the subscription fails, the failure is logged and the task continues as normal.
 
