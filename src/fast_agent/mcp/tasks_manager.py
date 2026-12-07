@@ -61,11 +61,13 @@ from fast_agent.mcp.tasks_extension import (
     GetTaskResult,
     InputRequiredTask,
     ModernCreateTaskResult,
+    TaskEventStream,
     TaskStatus,
     TaskStatusNotificationParams,
     UpdateTaskRequest,
     UpdateTaskRequestParams,
     UpdateTaskResult,
+    parse_task_event_streams,
 )
 from fast_agent.mcp.uri_security import sanitize_call_tool_result
 
@@ -75,6 +77,8 @@ if TYPE_CHECKING:
     from mcp.client.session import ClientSession
 
     from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
+    from fast_agent.mcp.events_subscriptions import EventSubscription
+    from fast_agent.mcp.task_event_streams import TaskEventStreamLinks, TaskEventStreamsMode
     from fast_agent.mcp.url_elicitation_required import URLElicitationDisplayItem
 
 logger = get_logger(__name__)
@@ -317,10 +321,16 @@ def _extract_result_summary(result: CallToolResult, *, handle: str | None = None
     return "(empty result)"
 
 
-def build_detached_tool_result(entry: TaskEntry, *, display_server_name: str) -> CallToolResult:
+def build_detached_tool_result(
+    entry: TaskEntry,
+    *,
+    display_server_name: str,
+    event_streams: Sequence[tuple[str, str | None]] = (),
+) -> CallToolResult:
     """Build a model-facing non-error CallToolResult for a detached background task.
 
-    Never includes the server's raw bearer ``remote_task_id``.
+    ``event_streams`` lists offered streams as ``(name, description)`` for the model
+    to subscribe to. Never includes the server's raw bearer ``remote_task_id``.
     """
     safe_status_message = (
         redact_task_id(
@@ -362,6 +372,15 @@ def build_detached_tool_result(entry: TaskEntry, *, display_server_name: str) ->
     }
     if safe_last_error is not None:
         payload["last_error"] = safe_last_error
+    if event_streams:
+        payload["event_streams"] = [
+            {"name": name, "description": description} for name, description in event_streams
+        ]
+        payload["message"] = (
+            f"{message} The task offers the event streams listed in event_streams. "
+            f"To receive one's events, call tasks(action='subscribe', task_id='{entry.handle}', "
+            f"stream='<name>')."
+        )
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(payload, indent=2))],
         is_error=False,
@@ -423,6 +442,8 @@ class TaskEntry:
     input_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     pending_push_state: TaskStatusNotificationParams | None = field(default=None, repr=False)
     last_url_elicitations: list[URLElicitationDisplayItem] = field(default_factory=list, repr=False)
+    event_streams: list[TaskEventStream] = field(default_factory=list, repr=False)
+    """Event streams the task offers (draft ``eventStream``/``eventStreams``)."""
     watcher_task: asyncio.Task[None] | None = field(default=None, repr=False)
 
     @property
@@ -600,8 +621,10 @@ class McpTaskManager(WakeSource):
         owner: str | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         jitter: Callable[[], float] = random.random,
+        event_streams: TaskEventStreamLinks | None = None,
     ) -> None:
         self._requests = requests
+        self._event_streams = event_streams
         self._owner = owner or f"tasks:{id(self)}"
         self._sleep = sleep
         self._jitter = jitter
@@ -732,6 +755,7 @@ class McpTaskManager(WakeSource):
         entry.status_event.set()
         if entry.is_terminal:
             self._release_remote(entry)
+        self.finish_event_streams(entry)
 
     @staticmethod
     def _check_input_key_reuse(entry: TaskEntry, input_requests: InputRequests) -> None:
@@ -789,6 +813,43 @@ class McpTaskManager(WakeSource):
         self._entries[handle] = entry
         self._by_remote[remote_key] = handle
         return entry
+
+    @property
+    def event_streams_mode(self) -> TaskEventStreamsMode:
+        return self._event_streams.mode if self._event_streams is not None else "off"
+
+    def offer_event_streams(self, entry: TaskEntry, streams: list[TaskEventStream]) -> None:
+        """Record the event streams a running task offers and follow them per the mode."""
+        links = self._event_streams
+        if not streams or entry.is_terminal or links is None or not links.accepts(entry):
+            return
+        entry.event_streams = streams
+        links.offer(entry, streams)
+
+    def event_stream_key(self, handle: str, name: str) -> str | None:
+        """Return the event subscription key opened for ``handle``'s stream ``name``, if any."""
+        if self._event_streams is None:
+            return None
+        return self._event_streams.subscription_key(handle, name)
+
+    async def subscribe_event_stream(self, handle: str, name: str) -> EventSubscription:
+        """Subscribe to one of ``handle``'s offered event streams."""
+        entry = self.require_entry(handle)
+        if self._event_streams is None:
+            raise ValueError("Task event streams are not available.")
+        return await self._event_streams.subscribe(entry, name)
+
+    async def describe_event_streams(self, entry: TaskEntry) -> list[tuple[str, str | None]]:
+        """In ``choice`` mode, the offered streams' names and ``events/list`` descriptions."""
+        links = self._event_streams
+        if links is None or links.mode != "choice" or not entry.event_streams:
+            return []
+        return await links.describe(entry)
+
+    def finish_event_streams(self, entry: TaskEntry) -> None:
+        """End the task's event stream subscriptions once the task is terminal."""
+        if self._event_streams is not None and entry.is_terminal:
+            self._event_streams.finish(entry.handle)
 
     def _apply_common_fields(
         self,
@@ -848,6 +909,8 @@ class McpTaskManager(WakeSource):
             entry.status_event.set()
         if entry.is_terminal:
             self._release_remote(entry)
+        self.finish_event_streams(entry)
+        self.offer_event_streams(entry, parse_task_event_streams(task))
         return True
 
     async def _apply_task_state(
@@ -1424,6 +1487,8 @@ class McpTaskManager(WakeSource):
         entry = self._entries.pop(handle, None)
         if entry is not None:
             self._release_remote(entry)
+        if self._event_streams is not None:
+            self._event_streams.drop(handle)
         self._notified_input_keys.pop(handle, None)
         self._drop_queued_for_handle(handle)
 
@@ -1662,9 +1727,13 @@ class McpTaskManager(WakeSource):
 
     async def aclose(self) -> None:
         await self.stop_watchers()
+        if self._event_streams is not None:
+            await self._event_streams.aclose()
         clear_mcp_event_counts(owner=self._owner)
 
     async def reset(self) -> None:
+        if self._event_streams is not None:
+            await self._event_streams.reset()
         await self.aclose()
         self._entries.clear()
         self._by_remote.clear()
@@ -1833,6 +1902,7 @@ class TasksClientExtension(ClientExtension):
             created=created,
             wake=True,
         )
+        task_manager.offer_event_streams(entry, parse_task_event_streams(created))
         can_detach = (
             aggregator is not None
             and mcp_task_call_mode.get() == "detach_on_timeout"

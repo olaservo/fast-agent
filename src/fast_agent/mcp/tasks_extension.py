@@ -22,7 +22,9 @@ from mcp_types import (
     Result,
     ServerCapabilities,
 )
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
+
+from fast_agent.core.logging.logger import get_logger
 
 __all__ = [
     "TASKS_EXTENSION",
@@ -39,6 +41,8 @@ __all__ = [
     "DetailedTask",
     "DETAILED_TASK_ADAPTER",
     "ModernCreateTaskResult",
+    "TaskEventStream",
+    "parse_task_event_streams",
     "GetTaskRequestParams",
     "GetTaskRequest",
     "WorkingTaskResult",
@@ -70,6 +74,8 @@ __all__ = [
     "server_supports_tasks",
     "dump_task_wire",
 ]
+
+logger = get_logger(__name__)
 
 TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
 TASK_STATUS_NOTIFICATION = "notifications/tasks"
@@ -145,6 +151,43 @@ class ModernCreateTaskResult(Result, TaskBase):
     """Flat SEP-2663 ``CreateTaskResult`` (``resultType: "task"``)."""
 
     result_type: Literal["task"] = Field(alias="resultType")
+
+
+class TaskEventStream(BaseModel):
+    """Draft ``Task.eventStream`` (Task Event Streams, ext-events PR 2)."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    initial_cursor: str | None = Field(default=None, alias="initialCursor")
+
+
+def parse_task_event_streams(task: TaskBase) -> list[TaskEventStream]:
+    """Return the task's draft ``eventStream`` and experimental ``eventStreams`` entries.
+
+    Malformed entries are logged and skipped. A name listed twice is kept once.
+    """
+    extra = task.model_extra or {}
+    raw: list[Any] = []
+    if "eventStream" in extra:
+        raw.append(extra["eventStream"])
+    many = extra.get("eventStreams")
+    if isinstance(many, list):
+        raw.extend(many)
+    elif many is not None:
+        logger.warning("Ignoring task eventStreams that is not a list")
+    streams: dict[str, TaskEventStream] = {}
+    for item in raw:
+        try:
+            stream = TaskEventStream.model_validate(item)
+        except ValidationError as exc:
+            logger.warning(
+                "Ignoring malformed task event stream: " + str(exc).replace(task.task_id, "<task>")
+            )
+            continue
+        streams.setdefault(stream.name, stream)
+    return list(streams.values())
 
 
 class GetTaskRequestParams(RequestParams):

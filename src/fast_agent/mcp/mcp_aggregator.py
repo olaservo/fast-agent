@@ -131,6 +131,7 @@ from fast_agent.mcp.skills_extension import (
     ListSkillsResult,
     ReadResourceDirectoryResult,
 )
+from fast_agent.mcp.task_event_streams import TaskEventStreamLinks, TaskEventStreamsMode
 from fast_agent.mcp.tasks_extension import (
     CancelTaskResult,
     GetTaskResult,
@@ -220,7 +221,9 @@ class _EventsWakeSource:
         items: list[BackgroundWaitItem] = []
         for sub in self._aggregator.active_wake_subscriptions():
             label = f"{sub.server_name}/{sub.name}"
-            if sub.arguments:
+            if sub.task is not None:
+                label = f"{label} ({sub.task.handle})"
+            elif sub.arguments:
                 args = ", ".join(f"{k}={v}" for k, v in sorted(sub.arguments.items()))
                 label = f"{label} ({args})"
             items.append(BackgroundWaitItem(kind="event", label=label))
@@ -3901,9 +3904,19 @@ class MCPAggregator(ContextDependent):
     def tasks(self) -> McpTaskManager:
         """Background MCP task manager for this aggregator's servers (SEP-2663)."""
         if self._tasks is None:
-            self._tasks = McpTaskManager(self, owner=f"tasks:{id(self)}")
+            self._tasks = McpTaskManager(
+                self,
+                owner=f"tasks:{id(self)}",
+                event_streams=TaskEventStreamLinks(self, mode=self._task_event_streams_mode()),
+            )
             self._background_wake.register_source(self._tasks)
         return self._tasks
+
+    def _task_event_streams_mode(self) -> TaskEventStreamsMode:
+        config = self.context.config
+        if config is not None and config.mcp is not None:
+            return config.mcp.client.task_event_streams
+        return "auto"
 
     def has_tracked_tasks(self) -> bool:
         """Whether this aggregator has any tracked MCP tasks (active or recent)."""

@@ -119,6 +119,8 @@ class PollEventsResult(Result):
     truncated: bool = False
     has_more: bool = Field(default=False, alias="hasMore")
     next_poll_ms: int | None = Field(default=None, alias="nextPollMs")
+    terminated: bool = False
+    """Experimental (ext-events#26): the subscription ended normally; no further events."""
     result_type: Literal["complete"] = Field(default="complete", alias="resultType")
 
 

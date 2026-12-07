@@ -16,6 +16,30 @@ mcp:
     task_foreground_timeout_seconds: 30.0
 ```
 
+## Task event streams (experimental)
+
+`fast-agent` supports the draft [Task Event Streams](https://github.com/modelcontextprotocol/ext-events/pull/2) proposal, which adds an optional `eventStream` (`name`, `arguments`, `initialCursor`) to a task, and an experimental `eventStreams` list of the same entries. The server sends them on `CreateTaskResult` and on non-terminal `tasks/get` results.
+
+When a task carries streams and the same server supports [MCP Events](events.md), `fast-agent` subscribes to those event types with wake on, starting from `initialCursor` when present. Poll or push delivery follows what the event type offers. Events arrive as `<mcp-event ... task="task-1">` blocks and wake an idle agent through `agent.background_wake`. Task status is still watched through `tasks/get` as usual.
+
+If a `tasks/get` result names a stream that has no live subscription, for example after a restart or after the subscription failed, `fast-agent` subscribes again from its last cursor, or from `initialCursor` when it has none. A poll result with `terminated: true` (experimental) ends the subscription normally, and it is not resubscribed.
+
+When the task reaches a terminal status (completed, failed, cancelled or expired), each subscription is polled once more and then marked completed. It is removed when the task is cleared from local history. `/events` and `events(action="status")` list it with the task handle, and the server's `taskId` is replaced by the handle in arguments, event ids and payloads. Task subscriptions are not saved in session snapshots. A subscription the user or the model also made to the same stream, before or after the task, stays theirs and is left running when the task ends. Two tasks that offer the same stream with the same arguments share one subscription, which ends when the last of them ends.
+
+If the server lacks Events or the subscription fails, the failure is logged and the task continues as normal.
+
+`task_event_streams` sets the mode:
+
+- `auto` (default): subscribe to every stream the task offers.
+- `choice`: do not subscribe. When a task detaches, its result lists the offered streams with their `events/list` descriptions, and the `tasks` tool gains `tasks(action="subscribe", task_id="task-1", stream="<name>")`.
+- `"off"`: ignore task event streams.
+
+```yaml
+mcp:
+  client:
+    task_event_streams: choice
+```
+
 ## Model tool (`tasks`)
 
 When any attached server advertises `io.modelcontextprotocol/tasks` (or tracked tasks exist), the built-in `tasks` tool is exposed:
