@@ -7,6 +7,7 @@ ptc:
   function_names: 'canonical'
   direct_tools: []
   nested_tools: []
+  nested_tasks: 'wait'
   tool_format: 'auto'
   type_check: true
   output_guidance: 'auto'

@@ -102,6 +102,11 @@ currently unavailable names when PTC is enabled.
 matching tools code-only, with `direct_tools` taking precedence. The engine
 is not configurable.
 
+`nested_tasks` sets how a call from code treats an MCP task. With `wait` (the default)
+the call blocks until the task ends. With `detach`, it returns the detached-task result
+after `mcp.client.task_foreground_timeout_seconds`, under the same conditions as a direct
+call (see [MCP Tasks](../mcp/tasks.md)).
+
 PTC vocabulary **v1** is independent of the model and its direct-mode profile.
 With local shell access, every model gets the same keyword-only functions:
 
