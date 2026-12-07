@@ -5,7 +5,7 @@ import inspect
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, get_type_hints
+from typing import Any, Literal, get_type_hints
 
 import pytest
 from fastmcp.tools import FunctionTool
@@ -26,6 +26,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.interfaces import FastAgentLLMProtocol
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.mcp.common import McpDestination
+from fast_agent.mcp.tasks_manager import mcp_task_call_mode
 from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.ptc.catalog import PtcBindings, ToolRoute
 from fast_agent.types import RequestParams
@@ -417,5 +418,63 @@ async def test_standalone_restore_bindings_hints_and_sandbox_execution(tmp_path:
         )
         assert not exec_result.is_error
         assert calls == [("svc__add", route)]
+    finally:
+        await coordinator.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("nested_tasks", "expected_mode"),
+    [("wait", "wait_until_terminal"), ("detach", "detach_on_timeout")],
+)
+async def test_nested_tasks_sets_task_call_mode_for_calls_from_code(
+    tmp_path: Path, nested_tasks: Literal["wait", "detach"], expected_mode: str
+) -> None:
+    context = Context(
+        config=Settings(
+            ptc=ProgrammaticToolCallingSettings(enabled=True, nested_tasks=nested_tasks)
+        )
+    )
+    coordinator, _tools, _calls = _make_standalone_coordinator(
+        context=context,
+        config=AgentConfig(name="nested-tasks", servers=[], cwd=tmp_path),
+    )
+    modes: list[str] = []
+
+    async def call_tool_route(
+        name: str,
+        route: ToolRoute,
+        arguments: dict[str, Any] | None,
+        tool_use_id: str | None,
+        request_params: RequestParams | None = None,
+    ) -> CallToolResult:
+        del name, route, arguments, tool_use_id, request_params
+        modes.append(mcp_task_call_mode.get())
+        return _ok_result()
+
+    coordinator._call_tool_route = call_tool_route
+    try:
+        runtime = coordinator.runtime()
+        assert runtime is not None
+        route = ToolRoute("mcp", "svc__train", McpDestination("svc", "train"))
+        tool = Tool(
+            name="svc__train",
+            description="Start a training job",
+            input_schema={"type": "object", "properties": {}},
+        )
+
+        async def reconcile() -> None:
+            merged, routes = coordinator.merge_tools([(tool, route)], [])
+            runtime.model_tools(merged, routes=routes)
+
+        await coordinator.restore_bindings(
+            PtcBindings(functions={"train_fn": route}, listed={"svc__train": route}),
+            reconcile_tools=reconcile,
+        )
+
+        result = await coordinator.call_tool(runtime, {"code": "await train_fn()"}, "parent-1")
+        assert not result.is_error
+        assert modes == [expected_mode]
+        assert mcp_task_call_mode.get() == "detach_on_timeout"
     finally:
         await coordinator.close()
