@@ -13,7 +13,10 @@ Testing notes:
   user-visible formatting belongs in ui/test_model_display.py.
 """
 
+from typing import Any
+
 import pytest
+from mcp.types import Tool
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.llm_agent import LlmAgent
@@ -187,9 +190,25 @@ def test_model_query_structured_tools_policy():
     assert camel_case_config.structured_tool_policy == "defer"
 
 
-def test_model_query_unknown_parameter_is_rejected() -> None:
-    with pytest.raises(ModelConfigError, match="Unsupported model query parameter 'routing'"):
-        ModelFactory.parse_model_string("claude-sonnet-4-6?routing=vertex")
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        ("claude-sonnet-4-6?routing=vertex", "Unsupported model query parameter 'routing'"),
+        ("openai.gpt-4.1?routing=vertex", "Unsupported model query parameter 'routing'"),
+        (
+            "xai.grok-4.5?process_poll_default_wait_seconds=420",
+            "Unsupported model query parameter 'process_poll_default_wait_seconds'",
+        ),
+        (
+            "openai.gpt-4.1?routing=vertex&other=true",
+            r"Unsupported model query parameters 'other', 'routing'",
+        ),
+        ("gpt-5?unknown=", "Unsupported model query parameter 'unknown'"),
+    ],
+)
+def test_unknown_model_query_reports_invalid_keys(spec: str, message: str) -> None:
+    with pytest.raises(ModelConfigError, match=message):
+        ModelFactory.parse_model_string(spec)
 
 
 def test_explicit_anthropic_vertex_provider_namespace() -> None:
@@ -197,19 +216,6 @@ def test_explicit_anthropic_vertex_provider_namespace() -> None:
 
     assert config.provider == Provider.ANTHROPIC_VERTEX
     assert config.model_name == "claude-sonnet-4-6"
-
-
-def test_model_query_unknown_parameter_rejected_for_non_anthropic_model():
-    with pytest.raises(ModelConfigError, match="Unsupported model query parameter 'routing'"):
-        ModelFactory.parse_model_string("openai.gpt-4.1?routing=vertex")
-
-
-def test_process_poll_default_is_not_a_model_query_override() -> None:
-    with pytest.raises(
-        ModelConfigError,
-        match="Unsupported model query parameter 'process_poll_default_wait_seconds'",
-    ):
-        ModelFactory.parse_model_string("xai.grok-4.5?process_poll_default_wait_seconds=420")
 
 
 def test_model_query_poll_period_overrides_catalog_default() -> None:
@@ -228,19 +234,6 @@ def test_model_query_poll_period_rejects_invalid_values(value: str) -> None:
         match="Use an integer from 10 through 3600",
     ):
         ModelFactory.parse_model_string(f"xai.grok-4.5?poll_period={value}")
-
-
-def test_model_query_multiple_unknown_parameters_uses_plural_error() -> None:
-    with pytest.raises(
-        ModelConfigError,
-        match=r"Unsupported model query parameters 'other', 'routing'",
-    ):
-        ModelFactory.parse_model_string("openai.gpt-4.1?routing=vertex&other=true")
-
-
-def test_model_query_rejects_blank_unknown_parameter() -> None:
-    with pytest.raises(ModelConfigError, match="Unsupported model query parameter 'unknown'"):
-        ModelFactory.parse_model_string("gpt-5?unknown=")
 
 
 def test_model_preset_query_rejects_blank_values() -> None:
@@ -342,14 +335,26 @@ def test_parse_model_spec_to_model_config_matches_parse_model_string() -> None:
     assert parsed.to_model_config() == config
 
 
-def test_alias_sampling_defaults_preserve_user_provider_suffix_override() -> None:
-    config = ModelFactory.parse_model_string("qwen35:nebius")
-
+@pytest.mark.parametrize(
+    ("alias", "wire_model", "temperature", "top_p", "thinking"),
+    [
+        ("qwen35:nebius", "Qwen/Qwen3.5-397B-A17B:nebius", 0.6, 0.95, True),
+        ("qwen36instruct", "Qwen/Qwen3.6-35B-A3B:deepinfra", 0.7, 0.8, False),
+        ("kimi25", "moonshotai/Kimi-K2.5:novita", 1.0, 0.95, True),
+        ("kimi25instant", "moonshotai/Kimi-K2.5:novita", 0.6, 0.95, False),
+        ("kimi26", "moonshotai/Kimi-K2.6:deepinfra", 1.0, 0.95, True),
+        ("kimi26instant", "moonshotai/Kimi-K2.6:deepinfra", 0.6, 0.95, False),
+    ],
+)
+def test_hf_alias_sampling_and_route(
+    alias: str, wire_model: str, temperature: float, top_p: float, thinking: bool
+) -> None:
+    config = ModelFactory.parse_model_string(alias)
     assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "Qwen/Qwen3.5-397B-A17B:nebius"
-    assert config.temperature == 0.6
-    assert config.top_p == 0.95
-    assert config.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=True)
+    assert config.model_name == wire_model
+    assert config.temperature == temperature
+    assert config.top_p == top_p
+    assert config.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=thinking)
 
 
 def test_qwen36_alias_sets_deepinfra_sampling_defaults() -> None:
@@ -364,36 +369,6 @@ def test_qwen36_alias_sets_deepinfra_sampling_defaults() -> None:
     assert config.presence_penalty == 0.0
     assert config.repetition_penalty == 1.0
     assert config.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=True)
-
-
-def test_qwen36instruct_alias_disables_reasoning() -> None:
-    config = ModelFactory.parse_model_string("qwen36instruct")
-
-    assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "Qwen/Qwen3.6-35B-A3B:deepinfra"
-    assert config.temperature == 0.7
-    assert config.top_p == 0.8
-    assert config.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=False)
-
-
-def test_kimi25_alias_sets_thinking_sampling_defaults() -> None:
-    config = ModelFactory.parse_model_string("kimi25")
-
-    assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "moonshotai/Kimi-K2.5:novita"
-    assert config.temperature == 1.0
-    assert config.top_p == 0.95
-    assert config.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=True)
-
-
-def test_kimi25instant_alias_sets_instant_sampling_defaults() -> None:
-    config = ModelFactory.parse_model_string("kimi25instant")
-
-    assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "moonshotai/Kimi-K2.5:novita"
-    assert config.temperature == 0.6
-    assert config.top_p == 0.95
-    assert config.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=False)
 
 
 def test_kimi_alias_matches_current_promoted_kimi_defaults() -> None:
@@ -425,30 +400,10 @@ def test_qwen38_catalog_entry_resolves_to_huggingface_wire_contract() -> None:
     assert "video/mp4" in info.tokenizes
 
 
-def test_kimi26_alias_sets_thinking_sampling_defaults() -> None:
-    config = ModelFactory.parse_model_string("kimi26")
-
-    assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "moonshotai/Kimi-K2.6:deepinfra"
-    assert config.temperature == 1.0
-    assert config.top_p == 0.95
-    assert config.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=True)
-
-
-def test_kimi26instant_alias_sets_instant_sampling_defaults() -> None:
-    config = ModelFactory.parse_model_string("kimi26instant")
-
-    assert config.provider == Provider.HUGGINGFACE
-    assert config.model_name == "moonshotai/Kimi-K2.6:deepinfra"
-    assert config.temperature == 0.6
-    assert config.top_p == 0.95
-    assert config.reasoning_effort == ReasoningEffortSetting(kind="toggle", value=False)
-
-
 def test_model_query_transport_websocket_alias():
     config = ModelFactory.parse_model_string("codexplan?transport=ws")
     assert config.provider == Provider.CODEX_RESPONSES
-    assert config.model_name == "gpt-6.2-astra"
+    assert config.model_name == "gpt-6.3-astra"
     assert config.transport == "websocket"
 
 
@@ -507,9 +462,21 @@ def test_model_query_service_tier_normalizes_case_and_spacing():
     assert config.service_tier == "fast"
 
 
-def test_invalid_service_tier_query():
-    with pytest.raises(ModelConfigError, match="service_tier query value: 'turbo'"):
-        ModelFactory.parse_model_string("responses.gpt-5-mini?service_tier=%20TURBO%20")
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        ("responses.gpt-5-mini?service_tier=%20TURBO%20", "service_tier query value: 'turbo'"),
+        ("google.gemini-3.7-flash?service_tier=fast", "supports only service_tier=flex"),
+        ("google.gemini-3.5-flash?service_tier=flex", "does not support service_tier=flex"),
+        ("codexresponses.gpt-5.4?service_tier=flex", "does not support service_tier=flex"),
+        ("responses.gpt-5.3-chat-latest?service_tier=flex", "gpt-5.3-chat-latest"),
+        ("chatgpt?service_tier=flex", "chat-latest"),
+        ("responses.gpt-5.3-codex?service_tier=flex", "gpt-5.3-codex"),
+    ],
+)
+def test_invalid_service_tier_reports_expected_error(spec: str, message: str) -> None:
+    with pytest.raises(ModelConfigError, match=message):
+        ModelFactory.parse_model_string(spec)
 
 
 def test_google_gemini37_flex_service_tier_query() -> None:
@@ -518,16 +485,6 @@ def test_google_gemini37_flex_service_tier_query() -> None:
     assert config.provider == Provider.GOOGLE
     assert config.model_name == "gemini-3.7-flash"
     assert config.service_tier == "flex"
-
-
-def test_google_rejects_fast_service_tier_query() -> None:
-    with pytest.raises(ModelConfigError, match="supports only service_tier=flex"):
-        ModelFactory.parse_model_string("google.gemini-3.7-flash?service_tier=fast")
-
-
-def test_google_rejects_flex_for_unsupported_model() -> None:
-    with pytest.raises(ModelConfigError, match="does not support service_tier=flex"):
-        ModelFactory.parse_model_string("google.gemini-3.5-flash?service_tier=flex")
 
 
 def test_model_query_streaming_timeout() -> None:
@@ -604,6 +561,8 @@ def test_gpt6_ultrafast_service_tier_query(provider: Provider, model_name: str) 
         (Provider.RESPONSES, "custom-gpt-deployment"),
         (Provider.OPENRESPONSES, "custom-gpt-deployment"),
         (Provider.CODEX_RESPONSES, "gpt-6-luna"),
+        (Provider.RESPONSES, "gpt-6.3-astra"),
+        (Provider.CODEX_RESPONSES, "gpt-6.3-astra"),
         (Provider.CODEX_RESPONSES, "gpt-6.2-astra"),
         (Provider.CODEX_RESPONSES, "gpt-6-astra"),
         (Provider.CODEX_RESPONSES, "gpt-6.1-sol"),
@@ -618,26 +577,6 @@ def test_unsupported_ultrafast_service_tier_query_rejected(
         ModelFactory.parse_model_string(
             f"{provider.config_name}.{model_name}?service_tier=ultrafast"
         )
-
-
-def test_codexresponses_flex_service_tier_query_rejected() -> None:
-    with pytest.raises(ModelConfigError, match="does not support service_tier=flex"):
-        ModelFactory.parse_model_string("codexresponses.gpt-5.4?service_tier=flex")
-
-
-def test_responses_chatgpt_flex_service_tier_query_rejected() -> None:
-    with pytest.raises(ModelConfigError, match="gpt-5.3-chat-latest"):
-        ModelFactory.parse_model_string("responses.gpt-5.3-chat-latest?service_tier=flex")
-
-
-def test_chatgpt_alias_flex_service_tier_query_rejected() -> None:
-    with pytest.raises(ModelConfigError, match="chat-latest"):
-        ModelFactory.parse_model_string("chatgpt?service_tier=flex")
-
-
-def test_responses_codex_53_flex_service_tier_query_rejected() -> None:
-    with pytest.raises(ModelConfigError, match="gpt-5.3-codex"):
-        ModelFactory.parse_model_string("responses.gpt-5.3-codex?service_tier=flex")
 
 
 def test_model_query_web_tool_flags():
@@ -676,30 +615,32 @@ def test_invalid_transport_query():
         ModelFactory.parse_model_string("codexplan?transport=%20WEBSOCK%20")
 
 
-def test_transport_query_allows_responses_default_model():
-    config = ModelFactory.parse_model_string("gpt-5?transport=ws")
+@pytest.mark.parametrize(
+    ("spec", "model"),
+    [
+        ("gpt-5?transport=ws", "gpt-5"),
+        ("responses.gpt-5.2?transport=ws", "gpt-5.2"),
+        ("responses.gpt-5.3-codex?transport=ws", "gpt-5.3-codex"),
+    ],
+)
+def test_responses_model_allows_websocket(spec: str, model: str) -> None:
+    config = ModelFactory.parse_model_string(spec)
     assert config.provider == Provider.RESPONSES
-    assert config.model_name == "gpt-5"
+    assert config.model_name == model
     assert config.transport == "websocket"
 
 
-def test_transport_query_allows_responses_gpt_5_2() -> None:
-    config = ModelFactory.parse_model_string("responses.gpt-5.2?transport=ws")
-    assert config.provider == Provider.RESPONSES
-    assert config.model_name == "gpt-5.2"
-    assert config.transport == "websocket"
-
-
-def test_transport_query_allows_responses_codex_model():
-    config = ModelFactory.parse_model_string("responses.gpt-5.3-codex?transport=ws")
-    assert config.provider == Provider.RESPONSES
-    assert config.model_name == "gpt-5.3-codex"
-    assert config.transport == "websocket"
-
-
-def test_transport_query_rejects_responses_provider_for_codex_spark():
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "responses.gpt-5.3-codex-spark?transport=ws",
+        "openai.gpt-5?transport=ws",
+        "metaai.muse-spark-1.1?transport=ws",
+    ],
+)
+def test_websocket_transport_rejected_for_provider_model_pair(spec: str) -> None:
     with pytest.raises(ModelConfigError):
-        ModelFactory.parse_model_string("responses.gpt-5.3-codex-spark?transport=ws")
+        ModelFactory.parse_model_string(spec)
 
 
 def test_transport_query_allows_codexresponses_provider_for_codex_spark():
@@ -738,11 +679,6 @@ def test_x_search_query_allows_xai_grok() -> None:
     assert config.provider == Provider.XAI
     assert config.model_name == "grok-4.3"
     assert config.x_search is True
-
-
-def test_transport_query_rejects_openai_provider_even_with_responses_model():
-    with pytest.raises(ModelConfigError):
-        ModelFactory.parse_model_string("openai.gpt-5?transport=ws")
 
 
 def test_transport_query_composes_with_reasoning_and_verbosity():
@@ -791,11 +727,6 @@ def test_factory_builds_metaai_responses_llm_by_default() -> None:
     assert isinstance(llm, ResponsesLLM)
     assert llm.provider == Provider.META_AI
     assert llm._transport == "sse"
-
-
-def test_transport_query_rejects_metaai_provider() -> None:
-    with pytest.raises(ModelConfigError):
-        ModelFactory.parse_model_string("metaai.muse-spark-1.1?transport=ws")
 
 
 def test_factory_passes_service_tier_query_to_request_params() -> None:
@@ -987,24 +918,18 @@ def test_invalid_inputs():
             ModelFactory.parse_model_string(invalid_str)
 
 
-def test_invalid_structured_query():
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "claude-sonnet-4-5?structured=maybe",
+        "hf.zai-org/GLM-4.7?instant=on",
+        "gpt-5?verbosity=verbose",
+        "gpt-5?temperature=hot",
+    ],
+)
+def test_invalid_query_option_rejected(spec: str) -> None:
     with pytest.raises(ModelConfigError):
-        ModelFactory.parse_model_string("claude-sonnet-4-5?structured=maybe")
-
-
-def test_invalid_instant_query():
-    with pytest.raises(ModelConfigError):
-        ModelFactory.parse_model_string("hf.zai-org/GLM-4.7?instant=on")
-
-
-def test_invalid_verbosity_query():
-    with pytest.raises(ModelConfigError):
-        ModelFactory.parse_model_string("gpt-5?verbosity=verbose")
-
-
-def test_invalid_temperature_query():
-    with pytest.raises(ModelConfigError):
-        ModelFactory.parse_model_string("gpt-5?temperature=hot")
+        ModelFactory.parse_model_string(spec)
 
 
 def test_invalid_blank_model_query_values() -> None:
@@ -1419,18 +1344,17 @@ def test_factory_sampling_query_overrides_explicit_request_params() -> None:
     assert llm.default_request_params.repetition_penalty == 1.0
 
 
-def test_hf_sampling_overrides_route_non_openai_fields_to_extra_body() -> None:
-    factory = ModelFactory.create_factory("qwen35")
-    agent = LlmAgent(AgentConfig(name="test"))
-    llm = factory(agent)
-
+def _hf_request_args(model: str, *, tools: list[Tool] | None = None) -> dict[str, Any]:
+    factory = ModelFactory.create_factory(model)
+    llm = factory(LlmAgent(AgentConfig(name="test")))
     assert isinstance(llm, HuggingFaceLLM)
-
-    args = llm._prepare_api_request(
-        [{"role": "user", "content": "hi"}],
-        None,
-        llm.default_request_params,
+    return llm._prepare_api_request(
+        [{"role": "user", "content": "hi"}], tools, llm.default_request_params
     )
+
+
+def test_hf_sampling_overrides_route_non_openai_fields_to_extra_body() -> None:
+    args = _hf_request_args("qwen35")
 
     assert args["temperature"] == 0.6
     assert args["top_p"] == 0.95
@@ -1456,34 +1380,21 @@ def test_reasoning_field_names_are_not_model_query_parameters(field: str) -> Non
 
 
 def test_hf_omits_empty_tools_for_router_compatibility() -> None:
-    factory = ModelFactory.create_factory("qwen36")
-    agent = LlmAgent(AgentConfig(name="test"))
-    llm = factory(agent)
-
-    assert isinstance(llm, HuggingFaceLLM)
-
-    args = llm._prepare_api_request(
-        [{"role": "user", "content": "hi"}],
-        [],
-        llm.default_request_params,
-    )
+    args = _hf_request_args("qwen36", tools=[])
 
     assert "tools" not in args
     assert "tool_choice" not in args
 
 
-def test_hf_qwen36_instruct_alias_disables_thinking_via_reasoning_effort() -> None:
-    factory = ModelFactory.create_factory("qwen36instruct")
-    agent = LlmAgent(AgentConfig(name="test"))
-    llm = factory(agent)
-
-    assert isinstance(llm, HuggingFaceLLM)
-
-    args = llm._prepare_api_request(
-        [{"role": "user", "content": "hi"}],
-        None,
-        llm.default_request_params,
-    )
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "qwen36instruct",
+        "qwen35instruct",
+    ],
+)
+def test_hf_instruct_alias_disables_thinking_via_reasoning_effort(alias: str) -> None:
+    args = _hf_request_args(alias)
 
     extra_body = args.get("extra_body")
     assert isinstance(extra_body, dict)
@@ -1491,103 +1402,35 @@ def test_hf_qwen36_instruct_alias_disables_thinking_via_reasoning_effort() -> No
     assert "chat_template_kwargs" not in extra_body
 
 
-def test_hf_qwen35_instruct_alias_disables_thinking_via_reasoning_effort() -> None:
-    factory = ModelFactory.create_factory("qwen35instruct")
-    agent = LlmAgent(AgentConfig(name="test"))
-    llm = factory(agent)
-
-    assert isinstance(llm, HuggingFaceLLM)
-
-    args = llm._prepare_api_request(
-        [{"role": "user", "content": "hi"}],
-        None,
-        llm.default_request_params,
-    )
-
-    extra_body = args.get("extra_body")
-    assert isinstance(extra_body, dict)
-    assert args["reasoning_effort"] == "none"
-    assert "chat_template_kwargs" not in extra_body
-
-
-def test_hf_kimi25_alias_does_not_emit_thinking_override_for_thinking_mode() -> None:
-    factory = ModelFactory.create_factory("kimi25")
-    agent = LlmAgent(AgentConfig(name="test"))
-    llm = factory(agent)
-
-    assert isinstance(llm, HuggingFaceLLM)
-
-    args = llm._prepare_api_request(
-        [{"role": "user", "content": "hi"}],
-        None,
-        llm.default_request_params,
-    )
+@pytest.mark.parametrize(
+    ("alias", "absent_key"),
+    [
+        ("kimi25", "thinking"),
+        ("kimi26", "chat_template_kwargs"),
+    ],
+)
+def test_hf_kimi_alias_emits_no_thinking_override(alias: str, absent_key: str) -> None:
+    args = _hf_request_args(alias)
 
     assert args["temperature"] == 1.0
     assert args["top_p"] == 0.95
 
     extra_body = args.get("extra_body")
     if isinstance(extra_body, dict):
-        assert "thinking" not in extra_body
+        assert absent_key not in extra_body
     else:
         assert extra_body is None
 
 
-def test_hf_kimi25instant_alias_disables_thinking_via_reasoning_effort() -> None:
-    factory = ModelFactory.create_factory("kimi25instant")
-    agent = LlmAgent(AgentConfig(name="test"))
-    llm = factory(agent)
-
-    assert isinstance(llm, HuggingFaceLLM)
-
-    args = llm._prepare_api_request(
-        [{"role": "user", "content": "hi"}],
-        None,
-        llm.default_request_params,
-    )
-
-    assert args["temperature"] == 0.6
-    assert args["top_p"] == 0.95
-
-    assert args["reasoning_effort"] == "none"
-    assert "extra_body" not in args
-
-
-def test_hf_kimi26_alias_does_not_emit_thinking_override_for_thinking_mode() -> None:
-    factory = ModelFactory.create_factory("kimi26")
-    agent = LlmAgent(AgentConfig(name="test"))
-    llm = factory(agent)
-
-    assert isinstance(llm, HuggingFaceLLM)
-
-    args = llm._prepare_api_request(
-        [{"role": "user", "content": "hi"}],
-        None,
-        llm.default_request_params,
-    )
-
-    assert args["temperature"] == 1.0
-    assert args["top_p"] == 0.95
-
-    extra_body = args.get("extra_body")
-    if isinstance(extra_body, dict):
-        assert "chat_template_kwargs" not in extra_body
-    else:
-        assert extra_body is None
-
-
-def test_hf_kimi26instant_alias_disables_thinking_via_reasoning_effort() -> None:
-    factory = ModelFactory.create_factory("kimi26instant")
-    agent = LlmAgent(AgentConfig(name="test"))
-    llm = factory(agent)
-
-    assert isinstance(llm, HuggingFaceLLM)
-
-    args = llm._prepare_api_request(
-        [{"role": "user", "content": "hi"}],
-        None,
-        llm.default_request_params,
-    )
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "kimi25instant",
+        "kimi26instant",
+    ],
+)
+def test_hf_kimi_instant_alias_disables_thinking_via_reasoning_effort(alias: str) -> None:
+    args = _hf_request_args(alias)
 
     assert args["temperature"] == 0.6
     assert args["top_p"] == 0.95
@@ -1611,7 +1454,7 @@ def test_astra_long_context_query(query: str, expected: bool) -> None:
     config = ModelFactory.parse_model_string(f"astra?{query}")
     assert config.long_context is expected
     assert config.provider == Provider.CODEX_RESPONSES
-    assert config.model_name == "gpt-6.2-astra"
+    assert config.model_name == "gpt-6.3-astra"
 
 
 @pytest.mark.parametrize("value", ["", "maybe", "2", "1m", "null"])
@@ -1654,6 +1497,8 @@ def test_long_context_false_overrides_preset(default: str) -> None:
         ("codexresponses.gpt-6.1-terra", "high"),
         ("responses.gpt-6.1-terra", "medium"),
         ("luna", "high"),
+        ("codexresponses.gpt-6.3-astra", "high"),
+        ("responses.gpt-6.3-astra", "medium"),
         ("codexresponses.gpt-6.2-astra", "high"),
         ("codexresponses.gpt-6.2-sol", "high"),
         ("responses.gpt-6.2-astra", "medium"),
@@ -1742,6 +1587,7 @@ def test_gpt_6_sol_luna_reasoning_default_and_none(model: str, query: str, expec
     [
         # Sol/Luna share Astra's contract (asserted in test_model_database).
         ("astra", 872_000, 272_000),
+        ("gpt-6.3-astra", 1_050_000, 272_000),
         ("gpt-6.2-astra", 1_050_000, 272_000),
         ("astra6", 872_000, 272_000),
         ("gpt-6-astra", 1_050_000, 272_000),
@@ -1756,7 +1602,6 @@ def test_gpt_6_sol_luna_reasoning_default_and_none(model: str, query: str, expec
 )
 @pytest.mark.parametrize("query", ["", "?long_context=false", "?long_context=true", "?context=1m"])
 def test_astra_long_context_real_llm(model: str, window: int, base: int, query: str) -> None:
-    from fast_agent.commands.model_details import _iter_model_identity_lines
     from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
 
     llm = ModelFactory.create_factory(f"{model}{query}")(LlmAgent(AgentConfig(name="test")))
@@ -1771,35 +1616,36 @@ def test_astra_long_context_real_llm(model: str, window: int, base: int, query: 
     resolved_info = llm.resolved_model.build_model_info()
     assert resolved_info is not None
     assert resolved_info.context_window == expected
-    assert ("Context window", str(expected), False) in _iter_model_identity_lines(llm)
 
 
 @pytest.mark.parametrize(
     ("alias", "explicit"),
     [
+        ("gpt63astra", "responses.gpt-6.3-astra?reasoning=medium"),
+        ("astra62", "codexresponses.gpt-6.2-astra?reasoning=high"),
         ("gpt62astra", "responses.gpt-6.2-astra?reasoning=medium"),
         ("gpt62sol", "responses.gpt-6.2-sol?reasoning=medium"),
-        ("astra", "codexresponses.gpt-6.2-astra?reasoning=high"),
+        ("astra", "codexresponses.gpt-6.3-astra?reasoning=high"),
         ("sol", "codexresponses.gpt-6.2-sol?reasoning=high"),
-        ("codexplan", "codexresponses.gpt-6.2-astra?reasoning=high"),
+        ("codexplan", "codexresponses.gpt-6.3-astra?reasoning=high"),
         ("astra6", "codexresponses.gpt-6-astra?reasoning=high"),
         ("sol61", "codexresponses.gpt-6.1-sol?reasoning=high"),
         ("gpt6astra", "responses.gpt-6-astra?reasoning=medium"),
         ("gpt61sol", "responses.gpt-6.1-sol?reasoning=medium"),
     ],
 )
-def test_gpt_62_and_predecessor_alias_resolution(alias: str, explicit: str) -> None:
+def test_gpt_6_versioned_and_floating_alias_resolution(alias: str, explicit: str) -> None:
     assert ModelFactory.parse_model_string(alias) == ModelFactory.parse_model_string(explicit)
 
 
-@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol"])
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
 @pytest.mark.parametrize(
     ("provider", "default"), [("responses", "medium"), ("codexresponses", "high")]
 )
 @pytest.mark.parametrize(
     "effort", ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
 )
-def test_gpt_62_requests_use_supported_reasoning(
+def test_gpt_6_requests_use_supported_reasoning(
     model: str, provider: str, default: str, effort: str
 ) -> None:
     agent = LlmAgent(AgentConfig(name="test"), context=Context(config=Settings()))
@@ -1816,11 +1662,26 @@ def test_gpt_62_requests_use_supported_reasoning(
     assert args["reasoning"]["effort"] == expected
 
 
-@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol"])
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
 @pytest.mark.parametrize("provider", ["responses", "codexresponses"])
-def test_gpt_62_rejects_delegation_only_ultra_effort(model: str, provider: str) -> None:
+def test_gpt_6_rejects_delegation_only_ultra_effort(model: str, provider: str) -> None:
     with pytest.raises(ModelConfigError, match="Invalid reasoning query value"):
         ModelFactory.parse_model_string(f"{provider}.{model}?reasoning=ultra")
+
+
+def test_gpt_63_astra_explicit_chat_completions_route() -> None:
+    agent = LlmAgent(AgentConfig(name="test"), context=Context(config=Settings()))
+    model = "openai.gpt-6.3-astra"
+    assert model in ModelSelectionCatalog.list_current_models(Provider.OPENAI)
+    llm = ModelFactory.create_factory(f"{model}?reasoning=low")(agent, context=agent.context)
+    assert isinstance(llm, OpenAILLM)
+    assert llm.resolved_model.model_params is not None
+    assert not llm.resolved_model.model_params.ptc_enabled
+    args = llm._prepare_api_request([], None, RequestParams(max_tokens=1024))
+    assert args["model"] == "gpt-6.3-astra"
+    assert args["reasoning_effort"] == "low"
+    assert args["max_completion_tokens"] == 1024
+    assert "max_tokens" not in args
 
 
 def test_long_context_preserves_explicit_context_window_override() -> None:
@@ -1858,9 +1719,6 @@ def test_codex_responses_lite_is_opt_in_from_model_string(model: str, lite: bool
     assert ("instructions" in args) is not bool(developer)
     assert bool(developer) or not lite
     assert llm.standalone_web_search_enabled() is False  # web search is off by default
-    from fast_agent.commands.model_details import _iter_model_identity_lines
-
-    assert ("Responses Lite", "on", False) in _iter_model_identity_lines(llm) or not lite
 
 
 @pytest.mark.parametrize(
@@ -1879,8 +1737,6 @@ def test_codex_responses_lite_rejects_unsupported_models_and_providers(
 
 @pytest.mark.parametrize("model", ["openai.gpt-6-astra", "responses.gpt-5"])
 def test_long_context_does_not_enable_unsupported_models_or_routes(model: str) -> None:
-    from fast_agent.commands.model_details import _iter_model_identity_lines
-
     llm = ModelFactory.create_factory(f"{model}?long_context=true")(
         LlmAgent(AgentConfig(name="test"))
     )
@@ -1889,11 +1745,6 @@ def test_long_context_does_not_enable_unsupported_models_or_routes(model: str) -
     assert llm.model_info is not None
     assert llm._usage_accumulator.context_window_size == llm.model_info.context_window
     assert llm.resolved_model.context_window == llm.model_info.context_window
-    assert (
-        "Context window",
-        str(llm.model_info.context_window),
-        False,
-    ) in _iter_model_identity_lines(llm)
 
 
 def test_anthropic_does_not_advertise_astra_long_context() -> None:

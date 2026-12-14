@@ -8,6 +8,7 @@ from mcp.shared.exceptions import MCPError
 from mcp_types import HEADER_MISMATCH, ErrorData
 
 from fast_agent.history.turns import is_mcp_events_prompt, typed_turn_starts
+from fast_agent.mcp.background_wake import is_mcp_wake_message, mcp_wake_heading
 from fast_agent.mcp.events_extension import (
     EVENTS_FORBIDDEN,
     EVENTS_NOT_FOUND,
@@ -27,8 +28,6 @@ from fast_agent.mcp.events_subscriptions import (
     build_event_prompt_message,
     format_event_messages,
     format_poll_interval,
-    is_mcp_events_message,
-    mcp_events_heading,
     parse_poll_interval_ms,
     subscription_key,
 )
@@ -438,10 +437,10 @@ def test_event_prompt_message_metadata_heading_and_turns() -> None:
     single = build_event_prompt_message(
         [EventInboxItem("event", "k1", "jobs", EVENT, occurrence=_occurrence("COMPLETED"))]
     )
-    assert is_mcp_events_message(single)
+    assert is_mcp_wake_message(single)
     assert is_mcp_events_prompt(single)
     assert user_authored_text(single.content) == ""
-    assert mcp_events_heading(single) == f"events · jobs/{EVENT}"
+    assert mcp_wake_heading(single) == f"events · jobs/{EVENT}"
 
     repeated = build_event_prompt_message(
         [
@@ -450,7 +449,7 @@ def test_event_prompt_message_metadata_heading_and_turns() -> None:
             EventInboxItem("gap", "k1", "jobs", EVENT),
         ]
     )
-    assert mcp_events_heading(repeated) == f"events · jobs/{EVENT} ×3"
+    assert mcp_wake_heading(repeated) == f"events · jobs/{EVENT} ×3"
 
     two_distinct = build_event_prompt_message(
         [
@@ -458,7 +457,7 @@ def test_event_prompt_message_metadata_heading_and_turns() -> None:
             EventInboxItem("gap", "k2", "ci", "build.done"),
         ]
     )
-    assert mcp_events_heading(two_distinct) == f"events · jobs/{EVENT}, ci/build.done"
+    assert mcp_wake_heading(two_distinct) == f"events · jobs/{EVENT}, ci/build.done"
 
     three_distinct = build_event_prompt_message(
         [
@@ -467,7 +466,7 @@ def test_event_prompt_message_metadata_heading_and_turns() -> None:
             EventInboxItem("terminated", "k3", "deploy", "release.ready"),
         ]
     )
-    assert mcp_events_heading(three_distinct) == "events · 3 events"
+    assert mcp_wake_heading(three_distinct) == "events · 3 events"
 
     human = PromptMessageExtended(
         role="user", content=[TextContent(type="text", text="watch jobs")]
@@ -731,6 +730,17 @@ async def test_consecutive_wake_budget_pauses_and_resumes_on_reset() -> None:
     assert manager.consecutive_wakes == 0
     await asyncio.wait_for(wake_task, timeout=1)
     assert len(manager.take()) == 1
+    await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake_limit_of_zero_never_pauses() -> None:
+    manager = _manager(_Poller([]), _Sleeps(), max_consecutive_wakes=0)
+
+    for _ in range(50):
+        manager.record_wake_turn()
+
+    assert manager.wake_paused is False
     await manager.aclose()
 
 
@@ -1360,6 +1370,58 @@ async def test_rejected_stream_fails_subscribe_and_terminated_stream_ends() -> N
     assert [item.kind for item in manager.take()] == ["terminated"]
     assert manager.subscriptions() == [subscription]
     assert poller.stream_cursors == [None]
+
+
+@pytest.mark.asyncio
+async def test_open_stream_forbidden_mcperror_terminates_immediately() -> None:
+    poller = _Poller(
+        [],
+        delivery=["push"],
+        streams=[
+            _stream(
+                EventStreamActive(cursor="c0"),
+                ends=MCPError(EVENTS_FORBIDDEN, "Forbidden"),
+            )
+        ],
+    )
+    sleeps = _Sleeps()
+    manager = _manager(poller, sleeps)
+
+    subscription = await manager.subscribe("demo", EVENT, ARGS)
+    await _until(lambda: subscription.status == "terminated")
+
+    assert subscription.last_error == "Forbidden"
+    assert [item.kind for item in manager.take()] == ["terminated"]
+    assert poller.stream_cursors == [None]
+    assert sleeps.delays == []
+
+
+@pytest.mark.asyncio
+async def test_open_stream_not_found_mcperror_rediscovers_before_terminating() -> None:
+    poller = _Poller(
+        [],
+        delivery=["push"],
+        streams=[
+            _stream(
+                EventStreamActive(cursor="c0"),
+                ends=MCPError(EVENTS_NOT_FOUND, "NotFound"),
+            ),
+            _stream(
+                EventStreamActive(cursor="c9"),
+                ends=MCPError(EVENTS_NOT_FOUND, "NotFound"),
+            ),
+        ],
+    )
+    sleeps = _Sleeps()
+    manager = _manager(poller, sleeps)
+
+    subscription = await manager.subscribe("demo", EVENT, ARGS)
+    await _until(lambda: subscription.status == "terminated")
+
+    assert poller.list_calls == 2
+    assert poller.stream_cursors == [None, None]
+    assert sleeps.delays == [1.0]
+    assert [item.kind for item in manager.take()] == ["gap", "terminated"]
 
 
 @pytest.mark.asyncio

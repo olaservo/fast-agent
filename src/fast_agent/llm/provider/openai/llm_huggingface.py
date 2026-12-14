@@ -22,6 +22,7 @@ from fast_agent.llm.provider.openai.llm_openai import (
     _OpenAICompletionResponse,
 )
 from fast_agent.llm.provider.openai.llm_openai_compatible import OpenAICompatibleLLM
+from fast_agent.llm.provider.openai.provider_profiles import move_sampling_fields_to_extra_body
 from fast_agent.llm.provider.request_images import (
     ChatRequestImageFitter,
     ImageBudget,
@@ -270,7 +271,7 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
     ) -> dict[str, Any]:
         arguments = super()._prepare_api_request(messages, tools, request_params)
         self._omit_empty_tools(arguments)
-        self._move_hf_sampling_fields_to_extra_body(arguments)
+        move_sampling_fields_to_extra_body(arguments, self._HF_EXTRA_BODY_SAMPLING_KEYS)
         self._apply_reasoning_toggle(arguments)
         profile = self._route_profile(arguments.get("model"))
         if profile and profile.use_legacy_json_schema and self._uses_huggingface_router():
@@ -331,25 +332,6 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
         # avoids that translation. Retain the schema; this is NOT bare JSON-object mode.
         arguments["response_format"] = {"type": "json_object", "schema": json_schema["schema"]}
 
-    def _move_hf_sampling_fields_to_extra_body(self, arguments: dict[str, Any]) -> None:
-        extra_body_raw = arguments.get("extra_body", {})
-        extra_body: dict[str, Any] = (
-            dict(extra_body_raw) if isinstance(extra_body_raw, dict) else {}
-        )
-
-        moved = False
-        for key in self._HF_EXTRA_BODY_SAMPLING_KEYS:
-            if key not in arguments:
-                continue
-            value = arguments.pop(key)
-            if value is None:
-                continue
-            extra_body[key] = value
-            moved = True
-
-        if moved or extra_body:
-            arguments["extra_body"] = extra_body
-
     def _apply_reasoning_toggle(self, arguments: dict[str, Any]) -> None:
         spec = self.reasoning_effort_spec
         profile = self._route_profile(arguments.get("model"))
@@ -406,17 +388,18 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
         route = self._router_route(model)
         if route is None:
             return None
-        profile = HUGGINGFACE_ROUTE_PROFILES.resolve(route)
-        if profile is not None:
-            return profile
-        overlay = self._resolved_model_spec.overlay if self._resolved_model_spec else None
-        if overlay is not None and overlay.manifest.profile is not None:
-            profile_model = ModelDatabase.normalize_model_name(overlay.manifest.profile)
+        profile_spec = (
+            self._resolved_model_spec.profile_name
+            if self._resolved_model_spec is not None and self._resolved_model_matches(model)
+            else None
+        )
+        if profile_spec is not None:
+            profile_model = ModelDatabase.normalize_model_name(profile_spec)
             if profile_model:
                 return HUGGINGFACE_ROUTE_PROFILES.resolve(
                     RouterRoute(model=profile_model, backend=route.backend)
                 )
-        return None
+        return HUGGINGFACE_ROUTE_PROFILES.resolve(route)
 
     def _preserves_opaque_wire_model_name(self) -> bool:
         overlay = self._resolved_model_spec.overlay if self._resolved_model_spec else None
@@ -442,6 +425,19 @@ class HuggingFaceLLM(OpenAICompatibleLLM):
             model=normalized_model,
             backend=backend,
         )
+
+    def _uses_extended_stream_timeouts(self) -> bool:
+        return not self._uses_huggingface_router()
+
+    def _should_probe_runtime_context_window(self) -> bool:
+        if getattr(self, "_runtime_context_window_probed", False):
+            return False
+        if self._explicit_context_window is not None:
+            return False
+        overlay = self._resolved_model_spec.overlay
+        if overlay is not None and overlay.manifest.metadata.context_window is not None:
+            return False
+        return not self._uses_huggingface_router() and bool(self._base_url())
 
     def _uses_huggingface_router(self) -> bool:
         effective = urlsplit(self._base_url() or "")

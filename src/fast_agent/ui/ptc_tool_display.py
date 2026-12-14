@@ -13,11 +13,11 @@ from mcp_types import TextContent
 from rich.console import Group
 from rich.text import Text
 
+from fast_agent.constants import EVENTS_TOOL_NAME
 from fast_agent.mcp.tool_result_metadata import (
     get_tool_result_media_preview,
     tool_result_display_metadata,
 )
-from fast_agent.tools.events_tool import EVENTS_TOOL_NAME
 from fast_agent.tools.shell_process import process_result_metadata
 from fast_agent.ui import console
 from fast_agent.ui.display_suppression import display_tools_enabled
@@ -187,8 +187,9 @@ class PtcToolDisplay:
         self._tail = None
         self._shell_tail = None
 
-    def start_shell(self, call_id: str) -> bool:
+    def start_shell(self, call_id: str, arguments: Mapping[str, object] | None = None) -> bool:
         """Defer a foreground shell header when compact aggregation is enabled."""
+        _ = arguments
         if not (self._show_bash and self._settings.aggregate_parallel):
             return False
         self._tail = None
@@ -205,6 +206,10 @@ class PtcToolDisplay:
         return True
 
     def _announce_running_shell(self, batch: _ShellBatch) -> None:
+        from fast_agent.ui.progress_display import progress_display
+
+        if not batch.pending or not display_tools_enabled() or progress_display.is_modal_paused:
+            return
         detail = f"{batch.pending}/{batch.total} running…" if batch.total > 1 else "running…"
         if batch.pending == 1:
             call_id = next(
@@ -394,7 +399,9 @@ class PtcToolDisplay:
             )
 
     def _announce_running(self, batch: _Batch) -> None:
-        if not batch.pending or not display_tools_enabled():
+        from fast_agent.ui.progress_display import progress_display
+
+        if not batch.pending or not display_tools_enabled() or progress_display.is_modal_paused:
             return
         batch.announced = True
         if len(batch.calls) == 1:

@@ -4,6 +4,7 @@ Enhanced prompt functionality with advanced prompt_toolkit features.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
@@ -38,7 +39,7 @@ from fast_agent.core.exceptions import AgentConfigError, format_fast_agent_error
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.integrations.hc_children import (
     HcAttachments,
-    active_event_waits,
+    active_background_waits,
     current_hc_attachments,
     format_status_summary,
     format_turn_end_lines,
@@ -131,6 +132,11 @@ ModelSettingT = TypeVar("ModelSettingT")
 
 class _LazyAgentCompleter(Completer):
     def __init__(self, **kwargs: Any) -> None:
+        if "owner_loop" not in kwargs:
+            try:
+                kwargs["owner_loop"] = asyncio.get_running_loop()
+            except RuntimeError:
+                kwargs["owner_loop"] = None
         self._kwargs = kwargs
         self._delegate: Completer | None = None
         self._lock = threading.Lock()
@@ -767,29 +773,31 @@ async def _show_input_startup(
             agent_name=agent_name,
             agent_provider=agent_provider,
         )
+        _sync_startup_output()
+        input_startup.show_live_tui_hint()
     if agent_provider and _startup_notices:
         _render_startup_notices(agent_name=agent_name, agent_provider=agent_provider)
     rich_print()
     help_message_shown = True
 
 
-def _resolve_event_waits(
+def _resolve_background_waits(
     agent_provider: "AgentApp | None",
     agent_name: str,
-) -> tuple[tuple[str, ...], bool]:
+) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
     if agent_provider is None:
-        return (), False
+        return (), (), False
     try:
         agent = agent_provider._agent(agent_name)
     except Exception:
-        return (), False
-    return active_event_waits(agent)
+        return (), (), False
+    return active_background_waits(agent)
 
 
 async def refresh_session_attachments(
     *, agent_name: str, agent_provider: "AgentApp | None", reuse_recent: bool = False
 ) -> list[str]:
-    """Update what an idle session is still attached to (hc children and/or wake events).
+    """Update what an idle session is still attached to (hc children and/or background MCP waits).
 
     Feeds the toolbar and the terminal status message; returns the lines to
     print when a turn ends.
@@ -799,14 +807,17 @@ async def refresh_session_attachments(
         await refresh_hc_attachments(reuse_recent=reuse_recent) if in_hc else HcAttachments()
     )
     background = active_process_count(agent_provider, agent_name) if in_hc else 0
-    event_waits, event_wake_paused = _resolve_event_waits(agent_provider, agent_name)
-    if event_waits:
+    event_waits, task_waits, event_wake_paused = _resolve_background_waits(
+        agent_provider, agent_name
+    )
+    if event_waits or task_waits:
         attachments = replace(
             attachments,
             event_waits=event_waits,
+            task_waits=task_waits,
             event_wake_paused=event_wake_paused,
         )
-    if not in_hc and not attachments.has_event_waits:
+    if not in_hc and not attachments.has_background_waits:
         report_session_attached(None)
         return []
     report_session_attached(format_status_summary(attachments, background))
@@ -964,8 +975,8 @@ async def get_enhanced_input(
         is_human_input=is_human_input,
     )
 
-    event_waits, event_wake_paused = (
-        ((), False) if is_human_input else _resolve_event_waits(agent_provider, agent_name)
+    event_waits, task_waits, event_wake_paused = (
+        ((), (), False) if is_human_input else _resolve_background_waits(agent_provider, agent_name)
     )
     warming = (
         nullcontext()
@@ -973,7 +984,7 @@ async def get_enhanced_input(
         else idle_cache_warming(
             session=session,
             warmer=resolve_cache_warmer(agent_provider, agent_name),
-            has_event_waits=bool(event_waits and not event_wake_paused),
+            has_event_waits=bool((event_waits or task_waits) and not event_wake_paused),
         )
     )
     try:

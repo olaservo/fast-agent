@@ -30,13 +30,22 @@
       "rationale": "Typer requires explicit callback signatures for command introspection and help output."
     },
     {
-      "tokens": 150,
+      "tokens": 157,
       "paths": [
         "fast_agent/llm/model_factory.py",
         "fast_agent/llm/model_factory.py"
       ],
-      "code_hash": "41f622f98f8ccc7f6524e67b8eb9f38377ed1d3026faae6c4f0c812326c49ed0",
+      "code_hash": "6a323f210fda793588576a5506c944e42c81ca92444cfbe33e61308c518175fb",
       "rationale": "Model configuration and frozen query overrides intentionally expose parallel typed fields with distinct semantics."
+    },
+    {
+      "tokens": 115,
+      "paths": [
+        "fast_agent/cli/runtime/request_builders.py",
+        "fast_agent/cli/runtime/request_builders.py"
+      ],
+      "code_hash": "c6812ecd4c82d2a114e9cbb623e48a642f10663ef0847931c96156377a120459",
+      "rationale": "Public request-building boundaries intentionally retain explicit typed keyword signatures."
     },
     {
       "tokens": 107,
@@ -46,15 +55,6 @@
       ],
       "code_hash": "c0307832b13397b0ddd1ffe7b812267d87adad10c63153bc774d88ccdb4e65f8",
       "rationale": "Public request-building boundaries intentionally retain explicit typed keyword signatures."
-    },
-    {
-      "tokens": 100,
-      "paths": [
-        "fast_agent/tools/docker_shell_environment.py",
-        "fast_agent/tools/local_shell_executor.py"
-      ],
-      "code_hash": "da6b65a264e8c74eab513a7313c2df608922d85ab53a739e1b662394052476a5",
-      "rationale": "Local and Docker executors intentionally adapt separate process lifecycles to the shared output tailer contract."
     }
   ]
 }

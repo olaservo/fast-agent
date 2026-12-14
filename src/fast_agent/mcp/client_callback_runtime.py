@@ -18,6 +18,7 @@ from mcp_types import (
     Implementation,
     ListRootsResult,
     ProgressNotification,
+    ResourceListChangedNotification,
     Root,
     SamplingCapability,
     SamplingToolsCapability,
@@ -211,6 +212,11 @@ class MCPClientCallbackRuntime:
 
         return self._forms_elicitation_handler()
 
+    def _elicitation_owner(self) -> object | None:
+        if self.aggregator is not None:
+            return self.aggregator
+        return self.context
+
     def _forms_elicitation_handler(self) -> ElicitationFnT:
         server_info = None
         if self.server_config is not None and self.server_config.command is not None:
@@ -220,6 +226,7 @@ class MCPClientCallbackRuntime:
             server_name=self.display_server_name,
             server_info=server_info,
             queue_url_elicitation=self.queue_url_elicitation,
+            owner=self._elicitation_owner(),
         )
 
     def _resolve_effective_elicitation_mode(self) -> str:
@@ -317,6 +324,8 @@ class MCPClientCallbackRuntime:
             and self.tool_list_changed_callback is not None
         ):
             asyncio.create_task(self._notify_tool_list_changed())
+        if isinstance(message, ResourceListChangedNotification) and self.aggregator is not None:
+            self.aggregator.mcp_skills.mark_stale(self.display_server_name)
         if self.aggregator is not None and not isinstance(
             message, ProgressNotification | Exception
         ):

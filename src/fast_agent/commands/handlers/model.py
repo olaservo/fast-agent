@@ -42,6 +42,7 @@ from fast_agent.commands.model_details import (
     add_model_details,
     enabled_label,
     format_model_switch_value,
+    format_reasoning_allowed_values,
     styled_model_line,
     styled_selected_with_allowed,
     styled_set_line,
@@ -54,12 +55,10 @@ from fast_agent.core.exceptions import (
     ModelConfigError,
     format_fast_agent_error,
 )
-from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
 from fast_agent.llm.reasoning_effort import (
     ReasoningEffortLevel,
     ReasoningEffortSetting,
     ReasoningEffortSpec,
-    available_reasoning_values,
     format_reasoning_setting,
     parse_reasoning_setting,
     validate_reasoning_setting,
@@ -360,40 +359,13 @@ def _resolve_toggle_to_default(
     return ReasoningEffortSetting(kind="toggle", value=True)
 
 
-def _reasoning_allowed_values_text(spec: ReasoningEffortSpec) -> str:
-    allowed = ", ".join(available_reasoning_values(spec))
-    if spec.kind != "budget" or not spec.budget_presets:
-        return allowed
-    return (
-        f"{allowed} (presets; any value between {spec.min_budget_tokens} "
-        f"and {spec.max_budget_tokens} is allowed)"
-    )
-
-
-def _add_reasoning_status(
-    outcome: CommandOutcome,
-    llm: "FastAgentLLMProtocol",
-    spec: ReasoningEffortSpec,
-) -> None:
-    current = format_reasoning_setting(resolve_reasoning_effort(llm) or spec.default)
-    outcome.add_message(
-        styled_selected_with_allowed(
-            REASONING_LABEL,
-            current,
-            _reasoning_allowed_values_text(spec),
-        ),
-        channel="system",
-        right_info="model",
-    )
-
-
 def _add_reasoning_validation_error(
     outcome: CommandOutcome,
     message: str,
     spec: ReasoningEffortSpec,
 ) -> None:
     outcome.add_message(
-        f"{message} Allowed values: {_reasoning_allowed_values_text(spec)}.",
+        f"{message} Allowed values: {format_reasoning_allowed_values(spec)}.",
         channel="error",
         right_info="model",
     )
@@ -421,7 +393,7 @@ def _add_invalid_reasoning_message(
 ) -> None:
     outcome.add_message(
         f"Invalid reasoning value '{value}'. "
-        f"Allowed values: {_reasoning_allowed_values_text(spec)}.",
+        f"Allowed values: {format_reasoning_allowed_values(spec)}.",
         channel="error",
         right_info="model",
     )
@@ -451,6 +423,8 @@ def _set_reasoning_command_setting(
     setting: ReasoningEffortSetting,
     spec: ReasoningEffortSpec,
 ) -> None:
+    from fast_agent.llm.provider.openai.llm_huggingface import HuggingFaceLLM
+
     # HF owns route-specific disable normalization; budget providers own effort mapping.
     if isinstance(llm, HuggingFaceLLM) or (setting.kind == "effort" and spec.kind == "budget"):
         try:
@@ -647,6 +621,7 @@ async def handle_model_reasoning(
         llm=llm,
         include_shell_budget=value is None,
         include_runtime_settings=value is None,
+        include_reasoning=value is None,
     )
 
     spec = resolve_reasoning_effort_spec(llm)
@@ -659,7 +634,6 @@ async def handle_model_reasoning(
         return outcome
 
     if value is None:
-        _add_reasoning_status(outcome, llm, spec)
         return outcome
 
     setting = _resolve_reasoning_command_setting(outcome, value=value, spec=spec)
@@ -758,7 +732,6 @@ async def handle_model_task_budget(
         agent=agent,
         llm=llm,
         include_shell_budget=value is None,
-        include_runtime_settings=value is None,
     )
 
     if not resolve_task_budget_supported(llm):
@@ -811,44 +784,26 @@ async def handle_model_task_budget(
 
 
 async def handle_model_web_search(
-    ctx: CommandContext,
-    *,
-    agent_name: str,
-    value: str | None,
+    ctx: CommandContext, *, agent_name: str, value: str | None
 ) -> CommandOutcome:
     return await _handle_model_web_tool(
-        ctx,
-        agent_name=agent_name,
-        value=value,
-        setting=WEB_SEARCH_SETTING,
+        ctx, agent_name=agent_name, value=value, setting=WEB_SEARCH_SETTING
     )
 
 
 async def handle_model_x_search(
-    ctx: CommandContext,
-    *,
-    agent_name: str,
-    value: str | None,
+    ctx: CommandContext, *, agent_name: str, value: str | None
 ) -> CommandOutcome:
     return await _handle_model_web_tool(
-        ctx,
-        agent_name=agent_name,
-        value=value,
-        setting=X_SEARCH_SETTING,
+        ctx, agent_name=agent_name, value=value, setting=X_SEARCH_SETTING
     )
 
 
 async def handle_model_web_fetch(
-    ctx: CommandContext,
-    *,
-    agent_name: str,
-    value: str | None,
+    ctx: CommandContext, *, agent_name: str, value: str | None
 ) -> CommandOutcome:
     return await _handle_model_web_tool(
-        ctx,
-        agent_name=agent_name,
-        value=value,
-        setting=WEB_FETCH_SETTING,
+        ctx, agent_name=agent_name, value=value, setting=WEB_FETCH_SETTING
     )
 
 
@@ -903,7 +858,20 @@ async def handle_model_status(
     value: str | None = None,
 ) -> CommandOutcome:
     del value
-    return await handle_model_reasoning(ctx, agent_name=agent_name, value=None)
+    outcome = CommandOutcome()
+    resolved = _resolve_agent_llm(ctx, agent_name=agent_name, outcome=outcome)
+    if resolved is None:
+        return outcome
+    add_model_details(
+        outcome,
+        ctx=ctx,
+        agent=resolved.agent,
+        llm=resolved.llm,
+        include_shell_budget=True,
+        include_runtime_settings=True,
+        include_reasoning=True,
+    )
+    return outcome
 
 
 MODEL_ACTION_HANDLERS: dict[str, ModelActionHandler] = {

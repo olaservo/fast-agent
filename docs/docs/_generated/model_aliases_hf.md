@@ -1,5 +1,6 @@
 | Model Alias | Maps to |
 | --- | --- |
+| `amazon-fmr/ergo` | `amazon-fmr/ergo` |
 | `beam` | `hf.reflection/Beam-1.0-501B-A23B:together` |
 | `DeepSeek V4.1 Flash (novita)` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:novita` |
 | `deepseek-ai/deepseek-v3.1` | `deepseek-ai/deepseek-v3.1` |
@@ -11,6 +12,7 @@
 | `deepseek-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:fireworks-ai` |
 | `deepseek-v41-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:novita` |
 | `deepseek41-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:novita` |
+| `ergo` | `hf.Amazon-FMR/Ergo:amazon-bedrock` |
 | `glimmer` | `hf.meta-models/Muse-Glimmer-30B:together?temperature=1.0&top_p=0.95&top_k=64` |
 | `glm` | `hf.zai-org/GLM-5.3:together` |
 | `GLM 5.2 (deepinfra)` | `hf.zai-org/GLM-5.2:deepinfra` |
@@ -58,6 +60,8 @@
 | `qwen/qwen3.6-35b-a3b` | `qwen/qwen3.6-35b-a3b` |
 | `qwen/qwen3.8-2.4t-a95b` | `qwen/qwen3.8-2.4t-a95b` |
 | `qwen/qwen3.8-27b` | `qwen/qwen3.8-27b` |
+| `qwen/qwen4-35b-a3b` | `qwen/qwen4-35b-a3b` |
+| `qwen/qwen4-35b-a3b-fp8` | `qwen/qwen4-35b-a3b-fp8` |
 | `qwen35` | `hf.Qwen/Qwen3.5-397B-A17B:deepinfra?temperature=0.6&top_p=0.95&top_k=20&min_p=0.0&presence_penalty=0.0&repetition_penalty=1.0&reasoning=on` |
 | `qwen35instruct` | `hf.Qwen/Qwen3.5-397B-A17B:deepinfra?temperature=0.7&top_p=0.8&top_k=20&min_p=0.0&presence_penalty=1.5&repetition_penalty=1.0&reasoning=off` |
 | `qwen36` | `hf.Qwen/Qwen3.6-35B-A3B:deepinfra?temperature=0.6&top_p=0.95&top_k=20&min_p=0.0&presence_penalty=0.0&repetition_penalty=1.0&reasoning=on` |

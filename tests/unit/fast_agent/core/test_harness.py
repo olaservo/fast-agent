@@ -290,7 +290,7 @@ async def test_file_harness_persistence_removes_empty_session_on_cancellation(
     from fast_agent.context import Context
     from fast_agent.core.harness_persistence import FileHarnessSessionPersistence
     from fast_agent.session.session_manager import SessionManager
-    from fast_agent.session.snapshot import SessionAgentSnapshot, snapshot_from_session_info
+    from fast_agent.session.snapshot import SessionAgentSnapshot, SessionSnapshot
 
     restoring = asyncio.Event()
 
@@ -310,10 +310,12 @@ async def test_file_harness_persistence_removes_empty_session_on_cancellation(
         metadata={"harness_session_id": "customer-123"},
         metadata_id_key="harness_session_id",
     )
-    snapshot = snapshot_from_session_info(session.info)
-    snapshot.continuation.agents["support"] = SessionAgentSnapshot(model_spec="test-model")
-    session._save_snapshot(snapshot)
-    manager.release_session(session.info.name)
+
+    def _patch(snapshot: SessionSnapshot) -> None:
+        snapshot.continuation.agents["support"] = SessionAgentSnapshot(model_spec="test-model")
+
+    session.patch_snapshot(_patch)
+    manager.release_session(session.session_id)
     persistence = FileHarnessSessionPersistence(tmp_path)
 
     task = asyncio.create_task(persistence.create_or_load("customer-123", instance, "support"))
@@ -755,7 +757,7 @@ async def test_harness_session_validates_after_file_persistence_hydration(
     from fast_agent.context import Context
     from fast_agent.core.harness_persistence import FileHarnessSessionPersistence
     from fast_agent.session.session_manager import SessionManager
-    from fast_agent.session.snapshot import SessionAgentSnapshot, snapshot_from_session_info
+    from fast_agent.session.snapshot import SessionAgentSnapshot, SessionSnapshot
 
     class ModelAgent(FakeAgent):
         def __init__(self) -> None:
@@ -786,14 +788,16 @@ async def test_harness_session_validates_after_file_persistence_hydration(
         metadata={"harness_session_id": "resumed"},
         metadata_id_key="harness_session_id",
     )
-    snapshot = snapshot_from_session_info(persisted.info)
-    snapshot.continuation.active_agent = "main"
-    snapshot.continuation.agents["main"] = SessionAgentSnapshot(
-        model_spec="codexresponses.gpt-5.6-sol?reasoning=medium",
-        provider="codexresponses",
-    )
-    persisted._save_snapshot(snapshot)
-    manager.release_session(persisted.info.name)
+
+    def _patch(snapshot: SessionSnapshot) -> None:
+        snapshot.continuation.active_agent = "main"
+        snapshot.continuation.agents["main"] = SessionAgentSnapshot(
+            model_spec="codexresponses.gpt-5.6-sol?reasoning=medium",
+            provider="codexresponses",
+        )
+
+    persisted.patch_snapshot(_patch)
+    manager.release_session(persisted.session_id)
 
     def validate_instance(instance: AgentInstance) -> None:
         agent = cast("ModelAgent", instance.agents["main"])
@@ -903,8 +907,15 @@ async def test_harness_session_saves_to_current_managed_session_after_session_sw
     assert (next_session.directory / "history_main-0.json").exists()
 
 
+@pytest.mark.parametrize(
+    "title_metadata, retained",
+    [({}, False), ({"title": "keep me"}, True)],
+    ids=["untitled", "titled"],
+)
 @pytest.mark.asyncio
-async def test_harness_close_removes_untitled_empty_persisted_session(tmp_path: "Path") -> None:
+async def test_harness_close_empty_persisted_session(
+    tmp_path: "Path", title_metadata: dict[str, str], retained: bool
+) -> None:
     from fast_agent.session.session_manager import SessionManager
 
     factory = InstanceFactory()
@@ -918,7 +929,7 @@ async def test_harness_close_removes_untitled_empty_persisted_session(tmp_path: 
         del instance, default_agent_name
         return manager, manager.create_session_with_id(
             session_id,
-            metadata={"harness_session_id": session_id},
+            metadata={"harness_session_id": session_id, **title_metadata},
             metadata_id_key="harness_session_id",
         )
 
@@ -929,42 +940,13 @@ async def test_harness_close_removes_untitled_empty_persisted_session(tmp_path: 
     )
 
     await sessions.create("empty")
-    assert (tmp_path / "sessions" / "empty" / "session.json").exists()
+    session_dir = tmp_path / "sessions" / "empty"
+    assert (session_dir / "session.json").exists()
 
     await sessions.close_all()
 
-    assert not (tmp_path / "sessions" / "empty").exists()
-
-
-@pytest.mark.asyncio
-async def test_harness_close_keeps_titled_empty_persisted_session(tmp_path: "Path") -> None:
-    from fast_agent.session.session_manager import SessionManager
-
-    factory = InstanceFactory()
-    manager = SessionManager(home_override=tmp_path)
-
-    async def create_persisted_session(
-        session_id: str,
-        instance: AgentInstance,
-        default_agent_name: str | None,
-    ):
-        del instance, default_agent_name
-        return manager, manager.create_session_with_id(
-            session_id,
-            metadata={"harness_session_id": session_id, "title": "keep me"},
-            metadata_id_key="harness_session_id",
-        )
-
-    sessions = HarnessSessions(
-        create_instance=factory.create,
-        dispose_instance=factory.dispose,
-        create_persisted_session=create_persisted_session,
-    )
-
-    await sessions.create("empty")
-    await sessions.close_all()
-
-    assert (tmp_path / "sessions" / "empty" / "session.json").exists()
+    assert session_dir.exists() is retained
+    assert (session_dir / "session.json").exists() is retained
 
 
 @pytest.mark.asyncio

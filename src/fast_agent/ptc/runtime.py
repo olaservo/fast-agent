@@ -25,6 +25,7 @@ from mcp_types import CallToolResult, ContentBlock, TextContent, Tool
 from fast_agent.constants import (
     FAST_AGENT_PTC_CALLS,
     FAST_AGENT_PTC_VALUE,
+    FAST_AGENT_SHELL_PROCESS_METADATA,
     FAST_AGENT_SUBAGENT_RESULT_METADATA,
 )
 from fast_agent.core.logging.logger import get_logger
@@ -148,6 +149,14 @@ _MISSING_BUILTIN = re.compile(
     r"has no attribute"
 )
 _MISSING_MODULE = re.compile(r"(?:Cannot resolve imported module `|No module named ')([^'`\n]+)")
+_MONTY_UNSUPPORTED_SYNTAX = re.compile(
+    r"NotImplementedError: The monty syntax parser does not yet support ([^\n]+)"
+)
+_MONTY_UNSUPPORTED_BUILTIN = re.compile(
+    r"(?:Name `(super|staticmethod|classmethod)` used when not defined"
+    r"|NameError: name '(super|staticmethod|classmethod)' is not defined)"
+)
+_MONTY_UNSUPPORTED_SUBCLASS = re.compile(r"TypeError: Monty does not support subclassing\b")
 # A literal list inside `gather(*[... for x in [...]])` whose comprehension `]` was dropped.
 _GATHER_BRACKETS = re.compile(r"closing parenthesis '\)' does not match opening parenthesis '\['")
 _GATHER_HINT = (
@@ -168,6 +177,8 @@ class _ExecutionStats:
     completed: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     started: int = 0
+    media_function: str | None = None
+    media_staged: int = 0
     calls: list[dict[str, Any]] = field(default_factory=list)
     # Nested results are consumed in the sandbox, so URL elicitations must be carried to the
     # exec_sandbox result for the user to see them.
@@ -177,13 +188,19 @@ class _ExecutionStats:
     running: dict[str, str] = field(default_factory=dict)
 
     def track_process(self, arguments: Mapping[str, Any], result: CallToolResult) -> None:
-        value = (result.meta or {}).get(FAST_AGENT_PTC_VALUE)
+        meta = result.meta or {}
+        value = meta.get(FAST_AGENT_PTC_VALUE)
         if not isinstance(value, Mapping) or not isinstance(value.get("process_id"), str):
             return
         process_id = value["process_id"]
         if value.get("status") != "running":
             self.running.pop(process_id, None)
-        elif process_id not in self.running:
+            return
+        shell_meta = meta.get(FAST_AGENT_SHELL_PROCESS_METADATA)
+        is_persistent = (
+            isinstance(shell_meta, Mapping) and shell_meta.get("lifecycle") == "persistent"
+        ) or bool(arguments.get("background") or arguments.get("run_in_background"))
+        if not is_persistent and process_id not in self.running:
             self.running[process_id] = str(arguments.get("command") or "")
 
 
@@ -238,6 +255,12 @@ class _NestedCalls:
             record["timing_ms"] = round(max(0.0, (time.perf_counter() - call_started) * 1000), 2)
         record.update(_call_record(call_id, tool_name, result), status="completed")
         (stats.failed if result.is_error else stats.completed).append(function_name)
+        # The built-in emits this receipt only after enqueueing the block. Count it here,
+        # even if the script discards the value or a sibling in gather() raises.
+        if function_name == stats.media_function and not result.is_error:
+            receipt = (result.meta or {}).get(FAST_AGENT_PTC_VALUE)
+            if isinstance(receipt, Mapping) and receipt.get("staged") is True:
+                stats.media_staged += 1
         stats.track_process(arguments, result)
         stats.url_elicitations.extend(url_elicitation_required_payloads(result))
         return result
@@ -265,6 +288,15 @@ class _PrintedOutput:
         return printed
 
 
+@dataclass(frozen=True, slots=True)
+class _DescriptionBaseline:
+    """Upfront stubs captured when ``exec_sandbox`` was first sent in the conversation."""
+
+    stubs: Mapping[str, str]
+    signatures: Mapping[str, str]
+    search_active: bool
+
+
 class ProgrammaticToolRuntime:
     """Owns the Monty pool, a fresh sandbox per run, and the store that runs share."""
 
@@ -284,6 +316,8 @@ class ProgrammaticToolRuntime:
         self._warned_patterns: set[str] = set()
         self._ledger = ledger if ledger is not None else PtcNameLedger()
         self._catalog = PtcCatalog(type_check_stubs=render_stubs({}))
+        self._catalog_built = False
+        self._sent_baseline: _DescriptionBaseline | None = None
         self._direct_shell_tool: str | None = None
         self._tool_format: PtcToolFormat = "json"
         # Shell output guidance in effect: "off" unless sandbox code can run local shell commands.
@@ -337,6 +371,7 @@ class ProgrammaticToolRuntime:
         sources: Mapping[str, str] | None = None,
         unavailable_sources: Mapping[str, str] | None = None,
         events_sources: Collection[str] = (),
+        skills_sources: Collection[str] = (),
         routes: Mapping[str, ToolRoute] | None = None,
     ) -> list[Tool]:
         """Replace the agent's tools with the code tool, keeping configured direct tools.
@@ -381,8 +416,10 @@ class ProgrammaticToolRuntime:
             sources=sources or {},
             unavailable_sources=unavailable_sources or {},
             events_sources=events_sources,
+            skills_sources=skills_sources,
             routes=routes or {},
         )
+        self._catalog_built = True
         return [self.tool(), *direct]
 
     def _build_catalog(
@@ -393,6 +430,7 @@ class ProgrammaticToolRuntime:
         sources: Mapping[str, str],
         unavailable_sources: Mapping[str, str],
         events_sources: Collection[str] = (),
+        skills_sources: Collection[str] = (),
         routes: Mapping[str, ToolRoute],
     ) -> PtcCatalog:
         canonical = self.vocabulary == 1
@@ -427,6 +465,21 @@ class ProgrammaticToolRuntime:
             and (self.search_forced or extra_stub_bytes > PTC_SEARCH_EXTRA_BYTE_THRESHOLD)
         )
         deferred = frozenset(extras) if search_active else frozenset()
+        baseline = (
+            self._sent_baseline
+            if canonical
+            and self._sent_baseline is not None
+            and self._sent_baseline.search_active == search_active
+            else None
+        )
+        late = (
+            frozenset(
+                name for name in functions if name not in deferred and name not in baseline.stubs
+            )
+            if baseline is not None
+            else frozenset()
+        )
+        excluded = deferred | late
         stubs = render_stubs(functions) + "".join(helper.stubs for helper in active_helpers)
         if search_active:
             stubs += SEARCH_STUBS
@@ -435,6 +488,7 @@ class ProgrammaticToolRuntime:
             tools=tools,
             sources=function_sources,
             deferred=deferred,
+            late=late,
             search_active=search_active,
             roster=(
                 build_roster(
@@ -442,6 +496,7 @@ class ProgrammaticToolRuntime:
                     deferred,
                     unavailable_sources,
                     events_sources=events_sources,
+                    skills_sources=skills_sources,
                 )
                 if search_active
                 else SourceRoster()
@@ -455,7 +510,7 @@ class ProgrammaticToolRuntime:
                 (
                     function
                     for name, function in functions.items()
-                    if name not in deferred and _returns_shell_output(tools[function.tool_name])
+                    if name not in excluded and _returns_shell_output(tools[function.tool_name])
                 ),
                 None,
             ),
@@ -503,19 +558,21 @@ class ProgrammaticToolRuntime:
             stub = function.stub()
             tokens = estimate_tokens(stub)
             deferred = name in catalog.deferred
+            late = name in catalog.late
             signature = function.signature()
             nested.append(
                 SurfaceTool(
                     tool=catalog.tools[function.tool_name],
                     exposure=ToolExposure.PROGRAMMATIC,
-                    context_tokens=0 if deferred else tokens,
+                    context_tokens=0 if (deferred or late) else tokens,
                     python_name=function.python_name,
                     signature=signature,
                     stub=stub,
                     deferred=deferred,
+                    late=late,
                     stub_tokens=tokens,
                     source=catalog.sources[name],
-                    seen=deferred and signature in seen_signatures,
+                    seen=(deferred or late) and signature in seen_signatures,
                 )
             )
         return ToolSurface(
@@ -613,11 +670,22 @@ class ProgrammaticToolRuntime:
             PTC_VOCABULARY_META: self.vocabulary,
         }
 
+    def _upfront_stub(self, function: PtcFunction) -> str:
+        baseline = self._sent_baseline
+        name = function.python_name
+        if (
+            baseline is not None
+            and baseline.search_active == self._catalog.search_active
+            and baseline.signatures.get(name) == function.signature()
+        ):
+            return baseline.stubs[name]
+        return function.stub()
+
     def tool(self) -> Tool:
         catalog = self._catalog
         stubs = "\n\n".join(
             [
-                *(function.stub() for function in catalog.upfront),
+                *(self._upfront_stub(function) for function in catalog.upfront),
                 *([SEARCH_STUBS.rstrip()] if catalog.search_active else []),
                 STORE_STUBS.rstrip(),
             ]
@@ -706,7 +774,7 @@ class ProgrammaticToolRuntime:
             catalog = self._catalog if catalog is None else catalog
             prelude = self._prelude(catalog)
             self._executions += 1
-            stats = _ExecutionStats()
+            stats = _ExecutionStats(media_function=catalog.attach_media_function)
             output = _PrintedOutput()
             started = time.perf_counter()
             calls = _NestedCalls(
@@ -816,11 +884,49 @@ class ProgrammaticToolRuntime:
         """Values sandbox code keeps between runs; sessions persist and restore it."""
         return self._store
 
+    def mark_description_sent(self) -> None:
+        """Freeze the upfront function set once ``exec_sandbox`` is sent to the model.
+
+        Functions added later in the conversation stay out of the description (preserving the
+        prompt prefix cache) and are announced via ``<fastagent:tool-definitions>`` instead.
+        A search-mode flip already rebuilds the description, so it captures a new baseline.
+        """
+        if self.vocabulary != 1 or not self._catalog_built:
+            return
+        catalog = self._catalog
+        if (
+            self._sent_baseline is not None
+            and self._sent_baseline.search_active == catalog.search_active
+        ):
+            return
+        self._sent_baseline = _DescriptionBaseline(
+            stubs={function.python_name: function.stub() for function in catalog.upfront},
+            signatures={function.python_name: function.signature() for function in catalog.upfront},
+            search_active=catalog.search_active,
+        )
+
+    def reset_description_baseline(self) -> None:
+        """Allow the next request to capture a fresh ``exec_sandbox`` description baseline."""
+        self._sent_baseline = None
+        if self._catalog.late:
+            catalog = self._catalog
+            shell_function = catalog.shell_function or next(
+                (
+                    function
+                    for name, function in catalog.functions.items()
+                    if name not in catalog.deferred
+                    and _returns_shell_output(catalog.tools[function.tool_name])
+                ),
+                None,
+            )
+            self._catalog = replace(catalog, late=frozenset(), shell_function=shell_function)
+
     def reset_conversation(self) -> None:
         """Forget what earlier runs of this conversation kept: stored values, media and names."""
         self._store.clear()
         self._media.clear()
         self._ledger.clear()
+        self.reset_description_baseline()
         # The tools are unchanged; only names from earlier in the conversation are forgotten.
         self._catalog = replace(self._catalog, retired=frozenset())
 
@@ -939,7 +1045,7 @@ class ProgrammaticToolRuntime:
             sections.append(f"Output:\n{printed}")
         if value is not None:
             sections.append(f"Result:\n{render_value(value)}")
-        if not printed and value is None and not stats.running:
+        if not printed and value is None and not stats.running and not stats.media_staged:
             sections.append("(no output; print() values or end with an expression)")
         if _UNAWAITED_CALL.search("\n".join(sections)):
             sections.append(
@@ -996,7 +1102,11 @@ def _running_note(stats: _ExecutionStats, catalog: PtcCatalog) -> str:
     process_id = next(iter(stats.running))
     wait = _process_wait_call(process_id, catalog)
     how = f"Wait for {pronoun} with `{wait}`" if wait else f"Wait for {pronoun}"
-    lines.append(f"{how}, or pass `check=True` to make a command wait until it finishes.")
+    lines.append(
+        f"{how}, or pass `check=True` to make a command wait until it finishes. "
+        "Foreground commands still running when the session ends are terminated; "
+        "relaunch servers, daemons, or VMs that must survive session exit with `background=True`."
+    )
     return "\n".join(lines)
 
 
@@ -1071,9 +1181,58 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
             "\nHint: `async with` and `asyncio.Semaphore` are not supported in the sandbox; "
             "throttle concurrency by batching calls into chunks with `asyncio.gather(...)`."
         )
+    if "has no attribute 'home'" in detail or "has no member `home`" in detail:
+        return (
+            "\nHint: `Path.home()` is not supported in the sandbox; use "
+            '`pathlib.Path(os.path.expanduser("~"))` instead.'
+        )
+    if "exclusive creation mode is not supported" in detail:
+        return (
+            '\nHint: `open(..., "x")` is not supported in the sandbox; check '
+            '`not os.path.exists(path)` and open with `"w"` instead.'
+        )
+    shell_call = (
+        f'`await {catalog.shell_function.python_name}(command="python3 script.py")`'
+        if catalog.shell_function is not None
+        else "`python3` in `shell()`"
+    )
+    syntax_match = _MONTY_UNSUPPORTED_SYNTAX.search(detail)
+    if syntax_match is not None:
+        construct = syntax_match.group(1).strip().rstrip(".")
+        return (
+            f"\nHint: Monty does not support {construct}; rewrite without it or run a script "
+            f"via {shell_call}."
+        )
+    builtin_match = _MONTY_UNSUPPORTED_BUILTIN.search(detail)
+    if builtin_match is not None:
+        name = builtin_match.group(1) or builtin_match.group(2)
+        if name == "super":
+            return (
+                "\nHint: Monty does not support `super()`; call the base class method directly "
+                f"or run a script via {shell_call}."
+            )
+        return (
+            f"\nHint: Monty does not support `@{name}`; use a plain method or module-level "
+            "function instead."
+        )
+    if _MONTY_UNSUPPORTED_SUBCLASS.search(detail) is not None:
+        return (
+            "\nHint: Monty only supports inheriting from user-defined classes or `object`; "
+            f"use composition or run a script via {shell_call}."
+        )
     mod_match = _MISSING_MODULE.search(detail)
     if mod_match is not None:
         mod_name = mod_match.group(1).split(".")[0]
+        if mod_name == "subprocess":
+            shell_name = (
+                catalog.shell_function.python_name
+                if catalog.shell_function is not None
+                else "shell"
+            )
+            return (
+                "\nHint: `subprocess` is unavailable in Monty; use "
+                f"`await {shell_name}(command=...)` instead."
+            )
         sources = {s.casefold(): s for s in catalog.sources.values()}
         if mod_name.casefold() in sources:
             src = sources[mod_name.casefold()]
@@ -1229,10 +1388,22 @@ def _header(status: str, stats: _ExecutionStats, started: float) -> str:
     elapsed = time.perf_counter() - started
     calls = len(stats.completed) + len(stats.failed)
     failed = f", {len(stats.failed)} failed" if stats.failed else ""
-    return f"Script {status} in {elapsed:.2f}s ({calls} call{'' if calls == 1 else 's'}{failed})"
+    header = f"Script {status} in {elapsed:.2f}s ({calls} call{'' if calls == 1 else 's'}{failed})"
+    media_failed = stats.failed.count(stats.media_function) if stats.media_function else 0
+    if stats.media_staged or media_failed:
+        header += f"\nMedia: {stats.media_staged} staged for next turn"
+        if media_failed:
+            header += f"; {media_failed} failed"
+        header += "."
+    return header
 
 
 def _syntax_error_result(report: str) -> CallToolResult:
+    if "Source is too deeply nested" in report:
+        report += (
+            "\nHint: Monty's parser rejects very large or deeply nested literals; "
+            "split the content or write it via `write_text_file`."
+        )
     return _error_result("Syntax error; the code was NOT executed.\n" + report)
 
 

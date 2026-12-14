@@ -7,19 +7,15 @@ import pytest
 
 from fast_agent.acp.command_io import ACPCommandIO
 from fast_agent.acp.slash.handlers import session as session_slash_handlers
-from fast_agent.acp.slash_commands import SlashCommandHandler
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.commands.session_summaries import FULL_SESSION_USAGE
 from fast_agent.commands.shared_command_intents import parse_session_command_intent
-from fast_agent.core.fastagent import AgentInstance
 from fast_agent.mcp.helpers.content_helpers import text_content
 from fast_agent.types import PromptMessageExtended
+from tests.support.acp_slash import make_slash_handler
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    from fast_agent.core.agent_app import AgentApp
-    from fast_agent.interfaces import AgentProtocol
 
 
 class _DefaultSessionManager:
@@ -59,16 +55,12 @@ class _App:
         return {}
 
 
-@pytest.mark.asyncio
-async def test_render_session_list_uses_acp_session_cwd(
-    tmp_path: Path,
-) -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
+@pytest.mark.parametrize(
+    "scope",
+    ["workspace", "app"],
+    ids=["uses_acp_session_cwd", "uses_app_session_store_when_configured"],
+)
+def test_render_session_list(tmp_path: Path, scope: str) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     list_calls: list[bool] = []
@@ -80,61 +72,12 @@ async def test_render_session_list_uses_acp_session_cwd(
             list_calls.append(include_empty)
             return []
 
-    cast("Any", instance.agents["main"]).context.session_manager = _Manager()
-
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), _Agent(session_manager=_Manager()))
     handler._acp_context = cast(
         "Any",
         SimpleNamespace(
             session_cwd=str(workspace.resolve()),
-            session_store_scope="workspace",
-            session_store_cwd=None,
-        ),
-    )
-
-    output = session_slash_handlers.render_session_list(handler)
-
-    assert "# sessions" in output
-    assert list_calls == [False]
-
-
-@pytest.mark.asyncio
-async def test_render_session_list_uses_app_session_store_when_configured(
-    tmp_path: Path,
-) -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    list_calls: list[bool] = []
-
-    class _Manager:
-        current_session = None
-
-        def list_sessions(self, *, include_empty: bool = True) -> list[object]:
-            list_calls.append(include_empty)
-            return []
-
-    cast("Any", instance.agents["main"]).context.session_manager = _Manager()
-
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
-    handler._acp_context = cast(
-        "Any",
-        SimpleNamespace(
-            session_cwd=str(workspace.resolve()),
-            session_store_scope="app",
+            session_store_scope=scope,
             session_store_cwd=None,
         ),
     )
@@ -147,18 +90,7 @@ async def test_render_session_list_uses_app_session_store_when_configured(
 
 @pytest.mark.asyncio
 async def test_handle_session_unknown_action_returns_diagnostic() -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), _Agent())
 
     output = await session_slash_handlers.handle_session(handler, "unknown-subcommand")
 
@@ -169,17 +101,7 @@ async def test_handle_session_unknown_action_returns_diagnostic() -> None:
 
 @pytest.mark.asyncio
 async def test_handle_session_blank_arguments_default_to_list() -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), _Agent())
 
     output = await session_slash_handlers.handle_session(handler, "   ")
 
@@ -190,12 +112,7 @@ async def test_handle_session_blank_arguments_default_to_list() -> None:
 async def test_handle_session_new_uses_acp_session_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
+    agent = _Agent()
     calls: list[tuple[str, str | None, dict[str, str] | None]] = []
 
     class _Manager:
@@ -205,14 +122,17 @@ async def test_handle_session_new_uses_acp_session_id(
 
         def create_session_with_id(self, session_id: str, metadata: dict | None = None):
             calls.append(("create_with_id", session_id, metadata))
-            return SimpleNamespace(info=SimpleNamespace(metadata=metadata or {}, name=session_id))
+            title = (metadata or {}).get("title")
+            return SimpleNamespace(
+                session_id=session_id,
+                snapshot=SimpleNamespace(
+                    display_title=title,
+                    metadata=SimpleNamespace(title=title, extras=metadata or {}),
+                ),
+            )
 
-    cast("Any", instance.agents["main"]).context.session_manager = _Manager()
-    handler = SlashCommandHandler(
-        session_id="acp-session-1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    agent.context.session_manager = _Manager()
+    handler = make_slash_handler(_App(), agent, session_id="acp-session-1")
 
     output = await session_slash_handlers.handle_session_new(handler, "Fresh start")
 
@@ -225,17 +145,7 @@ async def test_handle_session_new_uses_acp_session_id(
 
 @pytest.mark.asyncio
 async def test_format_outcome_includes_captured_history_overview() -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
-    handler = SlashCommandHandler(
-        session_id="s1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), _Agent())
     io = ACPCommandIO()
     await io.display_history_overview(
         "main",
@@ -261,12 +171,7 @@ async def test_handle_session_export_leaves_agent_unset_for_latest_target(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
+    agent = _Agent()
     captured: dict[str, object | None] = {}
 
     async def fake_handle_session_export(
@@ -318,15 +223,11 @@ async def test_handle_session_export_leaves_agent_unset_for_latest_target(
     workspace.mkdir()
 
     class _Manager:
-        current_session = SimpleNamespace(info=SimpleNamespace(name="persisted-1"))
+        current_session = SimpleNamespace(session_id="persisted-1")
 
-    cast("Any", instance.agents["main"]).context.session_manager = _Manager()
+    agent.context.session_manager = _Manager()
 
-    handler = SlashCommandHandler(
-        session_id="persisted-1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), agent, session_id="persisted-1")
     handler._acp_context = cast(
         "Any",
         SimpleNamespace(
@@ -355,12 +256,7 @@ async def test_handle_session_export_defaults_agent_only_with_current_session(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
+    agent = _Agent()
     captured: dict[str, object | None] = {}
 
     async def fake_handle_session_export(
@@ -412,15 +308,11 @@ async def test_handle_session_export_defaults_agent_only_with_current_session(
     workspace.mkdir()
 
     class _Manager:
-        current_session = SimpleNamespace(info=SimpleNamespace(name="persisted-1"))
+        current_session = SimpleNamespace(session_id="persisted-1")
 
-    cast("Any", instance.agents["main"]).context.session_manager = _Manager()
+    agent.context.session_manager = _Manager()
 
-    handler = SlashCommandHandler(
-        session_id="persisted-1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    handler = make_slash_handler(_App(), agent, session_id="persisted-1")
     handler._acp_context = cast(
         "Any",
         SimpleNamespace(
@@ -446,12 +338,7 @@ async def test_handle_session_export_uses_handler_session_when_manager_current_i
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
+    agent = _Agent()
     captured: dict[str, object | None] = {}
 
     async def fake_handle_session_export(
@@ -505,18 +392,18 @@ async def test_handle_session_export_uses_handler_session_when_manager_current_i
     class _Manager:
         current_session = None
 
-        def get_session(self, name: str):
-            if name == "persisted-1":
-                return SimpleNamespace(info=SimpleNamespace(name="persisted-1"))
+        def get_owned_session(self, name: str):
+            del name
             return None
 
-    cast("Any", instance.agents["main"]).context.session_manager = _Manager()
+        def read_session(self, name: str):
+            if name == "persisted-1":
+                return SimpleNamespace(session_id="persisted-1")
+            return None
 
-    handler = SlashCommandHandler(
-        session_id="persisted-1",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    agent.context.session_manager = _Manager()
+
+    handler = make_slash_handler(_App(), agent, session_id="persisted-1")
     handler._acp_context = cast(
         "Any",
         SimpleNamespace(
@@ -543,12 +430,7 @@ async def test_handle_session_export_rejects_stale_manager_current_session(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    app = _App()
-    instance = AgentInstance(
-        app=cast("AgentApp", app),
-        agents={"main": cast("AgentProtocol", _Agent())},
-        registry_version=0,
-    )
+    agent = _Agent()
 
     async def fail_handle_session_export(**kwargs) -> CommandOutcome:
         raise AssertionError(f"unexpected export handler call: {kwargs}")
@@ -563,19 +445,19 @@ async def test_handle_session_export_rejects_stale_manager_current_session(
     workspace.mkdir()
 
     class _Manager:
-        current_session = SimpleNamespace(info=SimpleNamespace(name="other-session"))
+        current_session = SimpleNamespace(session_id="other-session")
 
-        def get_session(self, name: str):
+        def get_owned_session(self, name: str):
             del name
             return None
 
-    cast("Any", instance.agents["main"]).context.session_manager = _Manager()
+        def read_session(self, name: str):
+            del name
+            return None
 
-    handler = SlashCommandHandler(
-        session_id="new-session",
-        instance=instance,
-        primary_agent_name="main",
-    )
+    agent.context.session_manager = _Manager()
+
+    handler = make_slash_handler(_App(), agent, session_id="new-session")
     handler._acp_context = cast(
         "Any",
         SimpleNamespace(
@@ -591,3 +473,37 @@ async def test_handle_session_export_rejects_stale_manager_current_session(
     )
 
     assert "No active session to export." in output
+
+
+@pytest.mark.asyncio
+async def test_acp_rename_alias_sets_session_title_and_emits_update(tmp_path: Path) -> None:
+    from fast_agent.session import SessionManager
+
+    manager = SessionManager(home_override=tmp_path / ".fast-agent", respect_env_override=False)
+    try:
+        session = manager.create_session_with_id("acp-session-1")
+        updates: list[str] = []
+        agent = _Agent(session_manager=manager)
+        handler = make_slash_handler(_App(), agent, session_id="acp-session-1")
+
+        async def fake_send_session_info_update() -> None:
+            updates.append(handler.session_id)
+
+        handler._send_session_info_update = fake_send_session_info_update  # type: ignore[method-assign]
+
+        available = {command.name: command for command in handler.get_available_commands()}
+        assert "rename" in available
+        assert available["rename"].input is not None
+        assert available["rename"].input.root.hint == "<text>"
+
+        output = await handler.execute_command("rename", "Sprint Notes")
+
+        assert "Session title set: Sprint Notes" in output
+        assert session.snapshot.metadata.title == "Sprint Notes"
+        assert updates == ["acp-session-1"]
+
+        empty_output = await handler.execute_command("rename", "")
+        assert "Usage: /session title <text> (or /rename <text>)" in empty_output
+        assert updates == ["acp-session-1"]
+    finally:
+        manager.close()

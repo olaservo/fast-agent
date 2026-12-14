@@ -62,19 +62,23 @@ class SurfaceTool:
     deferred: bool = False
     """A programmatic function whose stub is not in the code tool's description; sandbox code
     can still call it, and ``search_tools`` or a ``^tool:`` mention reveals its definition."""
+    late: bool = False
+    """A programmatic function added after the code tool's description was first sent; callable
+    from sandbox code and announced once in conversation context rather than in the description."""
     stub_tokens: int = 0
     """Estimated tokens of the function's stub, whether upfront or loaded on demand."""
     source: str | None = None
     """Source group of a programmatic function: an MCP server name, ``card``, ``agents``,
     ``local`` or ``builtin``."""
     seen: bool = False
-    """Whether this deferred function's signature is in the retained conversation."""
+    """Whether this deferred or late function's signature is in the retained conversation."""
 
     @property
     def large(self) -> bool:
         return (
             self.exposure is ToolExposure.PROGRAMMATIC
             and not self.deferred
+            and not self.late
             and self.context_tokens >= LARGE_STUB_TOKENS
         )
 
@@ -141,12 +145,21 @@ class ToolSurfaceProvider(Protocol):
     async def tool_surface(self) -> ToolSurface: ...
 
 
+@runtime_checkable
+class CachedToolSurfaceProvider(Protocol):
+    """Optional capability for reading the tool surface without triggering MCP refreshes."""
+
+    async def cached_tool_surface(self) -> ToolSurface: ...
+
+
 class ToolLister(Protocol):
     async def list_tools(self) -> ListToolsResult: ...
 
 
-async def resolve_tool_surface(agent: ToolLister) -> ToolSurface:
+async def resolve_tool_surface(agent: ToolLister, *, refresh: bool = True) -> ToolSurface:
     """Return the agent's tool surface, treating plain agents as all-direct."""
+    if not refresh and isinstance(agent, CachedToolSurfaceProvider):
+        return await agent.cached_tool_surface()
     if isinstance(agent, ToolSurfaceProvider):
         return await agent.tool_surface()
     return ToolSurface.direct((await agent.list_tools()).tools)

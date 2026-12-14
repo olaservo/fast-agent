@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Mapping
 from contextlib import suppress
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from fastmcp.tools import FunctionTool, ToolResult
@@ -22,7 +23,7 @@ from fast_agent.agents.tool_call_planning import (
     execute_planned_tool_call,
     plan_tool_calls,
 )
-from fast_agent.agents.tool_loop_progress import ToolLoopProgressEmitter
+from fast_agent.agents.tool_loop_progress import ToolLoopProgressEmitter, notify_tool_start
 from fast_agent.agents.tool_result_channels import build_tool_result_message
 from fast_agent.agents.tool_runner import ToolRunner, ToolRunnerHooks, _ToolLoopAgent
 from fast_agent.constants import (
@@ -53,8 +54,12 @@ from fast_agent.ui.tool_display import ToolCallDisplayRequest, ToolResultDisplay
 from fast_agent.utils.async_utils import gather_with_cancel
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Collection, Sequence
+
     from fast_agent.agents.agent_types import AgentConfig
     from fast_agent.context import Context
+    from fast_agent.core.logging.logger import Logger
+    from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
     from fast_agent.tools.execution_environment import EnvironmentTemporaryArtifacts
 
@@ -481,6 +486,7 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         tools: list[Tool] | None = None,
         *,
         refresh_tools: bool = False,
+        prepared_tool_tags: Mapping[str, PreparedToolTagContext] | None = None,
     ) -> PromptMessageExtended:
         """
         Generate a response using the LLM, and handle tool calls if necessary.
@@ -513,9 +519,13 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
                         },
                     )
 
+            resolved_prepared_tags: Mapping[str, PreparedToolTagContext] = (
+                prepared_tool_tags if prepared_tool_tags is not None else MappingProxyType({})
+            )
             if tools is None:
                 refresh_tools = True
-                tools = (await self.list_tools()).tools
+                list_result, resolved_prepared_tags = await self.list_tools_with_prepared_tags()
+                tools = list_result.tools
 
             runner = ToolRunner(
                 agent=self,
@@ -524,6 +534,7 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
                 tools=tools,
                 refresh_tools=refresh_tools,
                 hooks=self._build_tool_runner_hooks(request_params),
+                prepared_tool_tags=resolved_prepared_tags,
             )
             try:
                 return await runner.until_done()
@@ -699,6 +710,9 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
     def _tool_names(tool_schemas: Sequence[Tool]) -> list[str]:
         return [tool.name for tool in tool_schemas]
 
+    def _parallel_subagent_log_context(self) -> tuple[Logger, str]:
+        return logger, self.name
+
     def _close_streaming_for_parallel_subagents(
         self,
         tool_call_items: list[tuple[str, Any]],
@@ -713,9 +727,10 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
 
         did_close = self.close_active_streaming_display(reason="parallel subagent tool calls")
         if did_close:
-            logger.info(
+            event_logger, agent_name = self._parallel_subagent_log_context()
+            event_logger.info(
                 "Closing streaming display due to parallel subagent tool calls",
-                agent_name=self.name,
+                agent_name=agent_name,
                 tool_call_count=len(tool_call_items),
                 subagent_call_count=subagent_calls,
             )
@@ -790,12 +805,15 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         if settings is None or not settings._plugin_tool_call_review or not calls:
             return {}
 
+        from fast_agent.human_input.tool_review_prompt import resolve_tool_review_prompter
+        from fast_agent.mcp.common import SEP
         from fast_agent.plugins.tool_call_review import (
             PluginToolCall,
             load_plugin_tool_call_reviewers,
             review_plugin_tool_calls,
         )
 
+        prompter = resolve_tool_review_prompter(self)
         history = tuple(self.message_history)
         if history and history[-1] == request:
             history = history[:-1]
@@ -808,9 +826,16 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             history=history,
             request=request,
             tool_calls=[
-                PluginToolCall(call.correlation_id, call.name, call.arguments) for call in calls
+                PluginToolCall(
+                    call.correlation_id,
+                    call.name,
+                    call.arguments,
+                    server_name=call.name.split(SEP, 1)[0] or None if SEP in call.name else None,
+                )
+                for call in calls
             ],
             config=settings.plugins.config,
+            prompter=prompter,
         )
 
     def _unavailable_tool_hint(self, name: str) -> str | None:
@@ -828,7 +853,9 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         if metadata:
             tool_metadata[planned_call.correlation_id] = metadata
 
-        if self._is_builtin_subagent_tool(metadata):
+        if self._is_builtin_subagent_tool(metadata) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             self._show_subagent_message(planned_call.arguments)
             return None
 
@@ -897,7 +924,9 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         tool_call_id: str | None,
     ) -> ToolResultDisplayRequest | None:
         metadata = self._tool_display_metadata(planned_call.name)
-        if self._is_builtin_subagent_tool(metadata):
+        if self._is_builtin_subagent_tool(metadata) and not getattr(
+            self.display, "manages_terminal_viewport", False
+        ):
             await self._show_subagent_result(result)
             return None
         return ToolResultDisplayRequest(
@@ -1187,6 +1216,12 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
         """Return available tools for this agent. Overridable by subclasses."""
         return ListToolsResult(tools=list(self._tool_schemas))
 
+    async def list_tools_with_prepared_tags(
+        self,
+    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
+        """Return advertised tools and an immutable prepared-tag sidecar from the same read."""
+        return await self.list_tools(), MappingProxyType({})
+
     async def call_tool(
         self,
         name: str,
@@ -1205,14 +1240,11 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             )
 
         tool_handler = self.tool_handler_for(request_params)
-        tool_call_id = None
-        if tool_handler:
-            try:
-                tool_call_id = await tool_handler.on_tool_start(
-                    name, "local", arguments, tool_use_id
-                )
-            except Exception:
-                tool_call_id = None
+        tool_call_id = (
+            await notify_tool_start(tool_handler, name, "local", arguments, tool_use_id)
+            if tool_handler
+            else None
+        )
 
         token = None
         if tool_handler and tool_call_id:

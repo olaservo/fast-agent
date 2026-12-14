@@ -13,17 +13,25 @@ from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 from mcp_types import TextContent
 
-from fast_agent.tools.tool_surface import SurfaceTool, ToolSurface, ToolSurfaceProvider
+from fast_agent.tools.tool_surface import (
+    CachedToolSurfaceProvider,
+    SurfaceTool,
+    ToolSurface,
+    ToolSurfaceProvider,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
 
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+    from fast_agent.ptc.stubs import PtcFunction
 
 TOOL_MENTION_SERVER: Final = "tool"
 """Mention "server" name reserved for PTC function definitions: ``^tool:<name>``."""
 TOOL_DEFINITIONS_META: Final = "fast_agent_tool_definitions"
 """Text block metadata key listing the Python names of inserted definitions."""
+LATE_TOOL_DEFINITIONS_META: Final = "fast_agent_late_tool_definitions"
+"""Text block metadata flag marking system-announced late function definitions."""
 TOOL_DEFINITIONS_TAG: Final = "fastagent:tool-definitions"
 ORIGINAL_TEXT_META: Final = "fast_agent_original_text"
 """Text block metadata key holding the text as typed, before mentions were rewritten."""
@@ -101,8 +109,10 @@ def tool_mention_names(text: str) -> list[str]:
     return [mention_name(match) for match in iter_tool_mentions(text)]
 
 
-async def resolve_tool_mention_surface(agent: object) -> ToolSurface:
+async def resolve_tool_mention_surface(agent: object, *, refresh: bool = True) -> ToolSurface:
     """The agent's tool surface; empty for agents without programmatic functions."""
+    if not refresh and isinstance(agent, CachedToolSurfaceProvider):
+        return await agent.cached_tool_surface()
     if isinstance(agent, ToolSurfaceProvider):
         return await agent.tool_surface()
     return ToolSurface(tools=())
@@ -237,19 +247,35 @@ async def expand_agent_tool_mentions(agent: object, message: PromptMessageExtend
         expand_tool_mentions(await resolve_tool_mention_surface(agent), message)
 
 
+def _definition_stub(function: SurfaceTool | PtcFunction) -> str:
+    if isinstance(function, SurfaceTool):
+        return function.stub or ""
+    return function.stub()
+
+
 def render_tool_definitions(
-    functions: Sequence[SurfaceTool], *, tool_name: str = "exec_sandbox"
+    functions: Sequence[SurfaceTool | PtcFunction],
+    *,
+    tool_name: str = "exec_sandbox",
+    late: bool = False,
 ) -> TextContent:
-    """Render function stubs as one context block for a user message."""
-    stubs = "\n\n".join(function.stub or "" for function in functions)
-    text = (
-        f"<{TOOL_DEFINITIONS_TAG}>\n"
-        f"Selected `{tool_name}` function definitions:\n"
-        f"```python\n{stubs}\n```\n"
-        f"</{TOOL_DEFINITIONS_TAG}>"
+    """Render function stubs as one context block for a user or tool-result message."""
+    stubs = "\n\n".join(_definition_stub(function) for function in functions)
+    heading = (
+        f"Now available in `{tool_name}`:"
+        if late
+        else f"Selected `{tool_name}` function definitions:"
     )
+    text = (
+        f"<{TOOL_DEFINITIONS_TAG}>\n{heading}\n```python\n{stubs}\n```\n</{TOOL_DEFINITIONS_TAG}>"
+    )
+    meta: dict[str, object] = {
+        TOOL_DEFINITIONS_META: [function.python_name for function in functions]
+    }
+    if late:
+        meta[LATE_TOOL_DEFINITIONS_META] = True
     return TextContent(
         type="text",
         text=text,
-        meta={TOOL_DEFINITIONS_META: [function.python_name for function in functions]},
+        meta=meta,
     )

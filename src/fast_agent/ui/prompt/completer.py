@@ -37,15 +37,20 @@ from fast_agent.command_actions.models import (
 )
 from fast_agent.commands.command_catalog import get_command_spec
 from fast_agent.commands.handlers import history as history_handlers
-from fast_agent.commands.handlers import model as model_handlers
 from fast_agent.commands.history_summaries import collect_user_turns
 from fast_agent.commands.model_capabilities import (
+    model_supports_service_tier,
+    model_supports_web_fetch,
+    model_supports_web_search,
+    model_supports_x_search,
     resolve_reasoning_effort_spec,
     resolve_task_budget_supported,
     resolve_text_verbosity_spec,
+    service_tier_command_values,
 )
 from fast_agent.commands.renderers.tools_markdown import PTC_QUERY
 from fast_agent.config import get_settings
+from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.reasoning_effort import available_reasoning_values
 from fast_agent.llm.text_verbosity import available_text_verbosity_values
 from fast_agent.mcp.connect_targets import (
@@ -78,6 +83,7 @@ from fast_agent.utils.text import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator
 
+    from fast_agent.command_actions.models import PluginCommandCompletionFunction
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.interfaces import FastAgentLLMProtocol, LlmCapableProtocol
     from fast_agent.mcp.events_extension import EventDescriptor
@@ -87,6 +93,7 @@ if TYPE_CHECKING:
     from fast_agent.types import PromptMessageExtended
 
 
+logger = get_logger(__name__)
 CompletionResultT = TypeVar("CompletionResultT")
 McpConnectCompletionContext = Literal["target", "flag", "flag_value", "new_token"]
 JSON_FILE_SUFFIXES = frozenset({".json"})
@@ -252,6 +259,9 @@ class AgentCompleter(Completer):
         no_home_mode: bool = False,
         cwd: Path | None = None,
         session_manager: "SessionManager | None" = None,
+        owner_loop: asyncio.AbstractEventLoop | None = None,
+        live_extra_commands: "Mapping[str, str] | None" = None,
+        live_mode: bool | None = None,
     ) -> None:
         self.agents = agents
         self.current_agent = current_agent
@@ -259,9 +269,14 @@ class AgentCompleter(Completer):
         self.no_home_mode = no_home_mode
         self.cwd = cwd
         self.session_manager = session_manager
+        self.live_mode = bool(live_extra_commands) if live_mode is None else bool(live_mode)
         # Map commands to their descriptions for better completion hints
         self.commands = {
-            "mcp": "Manage MCP runtime servers (/mcp list|connect|disconnect|reconnect)",
+            "mcp": (
+                "Manage MCP runtime servers (/mcp connect|attach|disconnect|reconnect)"
+                if self.live_mode
+                else "Manage MCP runtime servers (/mcp list|connect|disconnect|reconnect)"
+            ),
             "connect": "Alias for /mcp connect with target auto-detection",
             "history": (
                 "Show conversation history overview "
@@ -284,7 +299,9 @@ class AgentCompleter(Completer):
             "environment": "List configured execution environments",
             "process": "Show, attach, or terminate shell processes",
             "events": _catalog_command_description("events"),
+            "tasks": _catalog_command_description("tasks"),
             "resume": "Resume the last session or specified session id",
+            "rename": "Set the current session title",
             "session": "Manage sessions (/session list|new|resume|title|fork|delete|pin|unpin|export)",
             "card": _catalog_command_description("card"),
             "agent": _catalog_command_description("agent"),
@@ -299,15 +316,34 @@ class AgentCompleter(Completer):
             self.commands.pop("tools", None)  # Remove tools command in human input mode
             self.commands.pop("usage", None)  # Remove usage command in human input mode
         self._add_plugin_commands()
+        if live_extra_commands:
+            if "exit" in live_extra_commands:
+                self.commands.pop("EXIT", None)
+                self.commands.pop("STOP", None)
+            rebuilt: dict[str, str] = {}
+            for k, v in self.commands.items():
+                rebuilt[k] = live_extra_commands.get(k, v)
+                if k == "mcp" and "copy" in live_extra_commands and "copy" not in rebuilt:
+                    rebuilt["copy"] = live_extra_commands["copy"]
+            for k, v in live_extra_commands.items():
+                if k not in rebuilt:
+                    rebuilt[k] = v
+            self.commands = rebuilt
         self.agent_types = agent_types or {}
         self._mention_cache: dict[tuple[Any, ...], AgentCompleter._CacheEntry] = {}
         self._mention_cache_ttl_seconds = 3.0
         self._completion_wait_timeout_seconds = 1.5
+        self._plugin_completer_cache: dict[
+            tuple[str, Path | None], PluginCommandCompletionFunction
+        ] = {}
         self._event_descriptor_fetches: set[tuple[str | None, str]] = set()
-        try:
-            self._owner_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._owner_loop = None
+        if owner_loop is not None:
+            self._owner_loop: asyncio.AbstractEventLoop | None = owner_loop
+        else:
+            try:
+                self._owner_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._owner_loop = None
 
     def _add_plugin_commands(self) -> None:
         if self.agent_provider is None or self.current_agent is None:
@@ -357,6 +393,19 @@ class AgentCompleter(Completer):
 
         return None
 
+    def _get_plugin_command_completer(
+        self,
+        completer_spec: str,
+        base_path: Path | None,
+    ) -> PluginCommandCompletionFunction:
+        cache_key = (completer_spec, base_path)
+        cached = self._plugin_completer_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        loaded = load_plugin_command_completion_function(completer_spec, base_path=base_path)
+        self._plugin_completer_cache[cache_key] = loaded
+        return loaded
+
     def _plugin_command_argument_completions(self, text: str) -> list[Completion] | None:
         if not text.startswith("/") or " " not in text or self.current_agent is None:
             return None
@@ -385,7 +434,7 @@ class AgentCompleter(Completer):
 
         try:
             plugin_agent = cast("PluginCommandAgentProtocol", agent)
-            completer = load_plugin_command_completion_function(spec.completer, base_path=base_path)
+            completer = self._get_plugin_command_completer(spec.completer, base_path)
             values = self._run_plugin_command_completion(
                 lambda: cast(
                     "Coroutine[Any, Any, list[PluginCommandCompletion | str]]",
@@ -403,6 +452,7 @@ class AgentCompleter(Completer):
                 ),
             )
         except Exception:
+            logger.debug(f"Plugin command completion failed for /{command_token}", exc_info=True)
             return []
         if values is None:
             return []
@@ -598,52 +648,35 @@ class AgentCompleter(Completer):
             values = ["adaptive" if value == "auto" else value for value in values]
         return values
 
-    def _supports_task_budget_setting(self) -> bool:
+    def _llm_supports(self, predicate: Callable[[FastAgentLLMProtocol], bool]) -> bool:
         llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return resolve_task_budget_supported(llm)
+        return llm is not None and predicate(llm)
+
+    def _supports_task_budget_setting(self) -> bool:
+        return self._llm_supports(resolve_task_budget_supported)
 
     def _resolve_task_budget_values(self) -> list[str]:
-        if not self._supports_task_budget_setting():
-            return []
-        return ["off", "20k", "64k", "128k", "256k"]
+        return ["off", "20k", "64k", "128k", "256k"] if self._supports_task_budget_setting() else []
 
     def _resolve_verbosity_values(self) -> list[str]:
         llm = self._current_agent_llm()
-        if not llm:
-            return []
-        return available_text_verbosity_values(resolve_text_verbosity_spec(llm))
+        return available_text_verbosity_values(resolve_text_verbosity_spec(llm)) if llm else []
 
     def _supports_web_search_setting(self) -> bool:
-        llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return model_handlers.model_supports_web_search(llm)
+        return self._llm_supports(model_supports_web_search)
 
     def _supports_x_search_setting(self) -> bool:
-        llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return model_handlers.model_supports_x_search(llm)
+        return self._llm_supports(model_supports_x_search)
 
     def _supports_service_tier_setting(self) -> bool:
-        llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return model_handlers.model_supports_service_tier(llm)
+        return self._llm_supports(model_supports_service_tier)
 
     def _resolve_service_tier_values(self) -> list[str]:
         llm = self._current_agent_llm()
-        if llm is None:
-            return []
-        return list(model_handlers.service_tier_command_values(llm))
+        return list(service_tier_command_values(llm)) if llm is not None else []
 
     def _supports_web_fetch_setting(self) -> bool:
-        llm = self._current_agent_llm()
-        if llm is None:
-            return False
-        return model_handlers.model_supports_web_fetch(llm)
+        return self._llm_supports(model_supports_web_fetch)
 
     def _complete_history_rewind(self, partial: str):
         user_turns = self._iter_user_turns()
@@ -693,10 +726,10 @@ class AgentCompleter(Completer):
 
         manager = self.session_manager or get_session_manager()
         current_session = manager.current_session
-        current_session_id = current_session.info.name if current_session is not None else None
+        current_session_id = current_session.session_id if current_session is not None else None
         sessions = apply_session_window(manager.list_sessions(include_empty=False))
-        for session_info in sessions:
-            session_id = session_info.name
+        for stored in sessions:
+            session_id = stored.session_id
             if not include_current and session_id == current_session_id:
                 continue
             display_name = display_session_name(session_id)
@@ -705,11 +738,13 @@ class AgentCompleter(Completer):
                 or starts_with_casefold(display_name, partial)
             ):
                 continue
-            display_time = session_info.last_activity.strftime("%Y-%m-%d %H:%M")
-            summary = extract_session_title(session_info.metadata)
+            display_time = stored.snapshot.last_activity.astimezone().strftime("%Y-%m-%d %H:%M")
+            summary = extract_session_title(stored)
             if summary:
-                summary = summary[:30]
-                display_meta = f"{display_time} • {summary}"
+                normalized_summary = " ".join(summary.split())
+                if len(normalized_summary) > 240:
+                    normalized_summary = normalized_summary[:239] + "…"
+                display_meta = f"{display_time} • {normalized_summary}"
             else:
                 display_meta = display_time
             yield Completion(
@@ -1128,14 +1163,14 @@ class AgentCompleter(Completer):
             for completion in self._complete_shell_paths(partial, delete_len)
         ]
 
-    def _complete_shell_paths(self, partial: str, delete_len: int, max_results: int = 100):
-        """Complete file/directory paths for shell commands.
-
-        Args:
-            partial: The partial path to complete.
-            delete_len: Number of characters to delete for the completion.
-            max_results: Maximum number of completions to yield (default 100).
-        """
+    def _iter_directory_path_completions(
+        self,
+        partial: str,
+        *,
+        delete_len: int,
+        max_results: int | None = None,
+        transform_text: Callable[[str], str] | None = None,
+    ):
         resolved = self._resolve_completion_search(partial)
         if not resolved:
             return
@@ -1147,7 +1182,7 @@ class AgentCompleter(Completer):
         try:
             count = 0
             for entry in sorted(search_dir.iterdir()):
-                if count >= max_results:
+                if max_results is not None and count >= max_results:
                     break
                 name = entry.name
                 if name.startswith(".") and not prefix.startswith("."):
@@ -1155,25 +1190,26 @@ class AgentCompleter(Completer):
                 if not starts_with_casefold(name, prefix):
                     continue
 
-                completion_text = f"{completion_prefix}{name}" if completion_prefix else name
-
-                if entry.is_dir():
-                    yield Completion(
-                        completion_text + "/",
-                        start_position=-delete_len,
-                        display=name + "/",
-                        display_meta="directory",
-                    )
-                else:
-                    yield Completion(
-                        completion_text,
-                        start_position=-delete_len,
-                        display=name,
-                        display_meta="file",
-                    )
+                is_dir = entry.is_dir()
+                suffix = "/" if is_dir else ""
+                completion_text = (
+                    f"{completion_prefix}{name}" if completion_prefix else name
+                ) + suffix
+                yield Completion(
+                    transform_text(completion_text) if transform_text else completion_text,
+                    start_position=-delete_len,
+                    display=name + suffix,
+                    display_meta="directory" if is_dir else "file",
+                )
                 count += 1
         except (PermissionError, FileNotFoundError, NotADirectoryError):
             pass
+
+    def _complete_shell_paths(self, partial: str, delete_len: int, max_results: int = 100):
+        """Complete file/directory paths for shell commands."""
+        yield from self._iter_directory_path_completions(
+            partial, delete_len=delete_len, max_results=max_results
+        )
 
     def _complete_local_attachment_paths(self, partial: str) -> list[Completion]:
         decoded_partial = unquote(partial)
@@ -1187,38 +1223,13 @@ class AgentCompleter(Completer):
             except ValueError:
                 return []
 
-        resolved = self._resolve_completion_search(decoded_partial)
-        if not resolved:
-            return []
-
-        search_dir = resolved.search_dir
-        prefix = resolved.prefix
-        completion_prefix = resolved.completion_prefix
-        completions: list[Completion] = []
-        try:
-            for entry in sorted(search_dir.iterdir()):
-                name = entry.name
-                if name.startswith(".") and not prefix.startswith("."):
-                    continue
-                if not starts_with_casefold(name, prefix):
-                    continue
-
-                completion_text = f"{completion_prefix}{name}" if completion_prefix else name
-                if entry.is_dir():
-                    completion_text += "/"
-
-                completions.append(
-                    Completion(
-                        encode_local_attachment_reference(completion_text),
-                        start_position=-len(partial),
-                        display=name + ("/" if entry.is_dir() else ""),
-                        display_meta="directory" if entry.is_dir() else "file",
-                    )
-                )
-        except (PermissionError, FileNotFoundError, NotADirectoryError):
-            return []
-
-        return completions
+        return list(
+            self._iter_directory_path_completions(
+                decoded_partial,
+                delete_len=len(partial),
+                transform_text=encode_local_attachment_reference,
+            )
+        )
 
     def _complete_subcommands(
         self,
@@ -1429,15 +1440,8 @@ class AgentCompleter(Completer):
         agent = self._current_agent_object()
         if not callable(getattr(agent, "list_tools", None)):
             return []
-        surface = await resolve_tool_surface(cast("ToolLister", agent))
-        attached_servers = list(
-            dict.fromkeys(
-                [
-                    *_attached_mcp_servers_for_completion(self),
-                    *(await self._list_connected_resource_servers()),
-                ]
-            )
-        )
+        surface = await resolve_tool_surface(cast("ToolLister", agent), refresh=False)
+        attached_servers = _attached_mcp_servers_for_completion(self)
         ptc = surface.programmatic
 
         entries: list[ToolCompletionEntry] = []
@@ -1597,7 +1601,9 @@ class AgentCompleter(Completer):
         self, create_awaitable: Callable[[], Coroutine[Any, Any, CompletionResultT]]
     ) -> CompletionResultT | None:
         owner_loop = self._owner_loop
-        if owner_loop is not None and owner_loop.is_running():
+        if owner_loop is not None:
+            if not owner_loop.is_running():
+                return None
             try:
                 current_loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -1606,20 +1612,21 @@ class AgentCompleter(Completer):
             if current_loop is owner_loop:
                 return None
 
-            if current_loop is not owner_loop:
-                awaitable = create_awaitable()
-                future = asyncio.run_coroutine_threadsafe(awaitable, owner_loop)
-                try:
-                    return future.result(timeout=self._completion_wait_timeout_seconds)
-                except FuturesTimeoutError:
-                    future.cancel()
-                    return None
-                except Exception:
-                    return None
+            awaitable = create_awaitable()
+            future = asyncio.run_coroutine_threadsafe(awaitable, owner_loop)
+            try:
+                return future.result(timeout=self._completion_wait_timeout_seconds)
+            except FuturesTimeoutError:
+                future.cancel()
+                return None
+            except Exception:
+                return None
 
         try:
             awaitable = create_awaitable()
-            return run_coroutine(awaitable)
+            return run_coroutine(
+                asyncio.wait_for(awaitable, timeout=self._completion_wait_timeout_seconds)
+            )
         except Exception:
             return None
 
@@ -1635,20 +1642,31 @@ class AgentCompleter(Completer):
         except RuntimeError:
             current_loop = None
 
+        owner_loop = self._owner_loop
+        if owner_loop is not None and current_loop is not owner_loop:
+            return self._run_async_completion(create_awaitable)
+
+        timeout = self._completion_wait_timeout_seconds
         if current_loop is None or not current_loop.is_running():
             try:
-                return run_coroutine(create_awaitable())
+                return run_coroutine(asyncio.wait_for(create_awaitable(), timeout=timeout))
             except Exception:
+                logger.debug("Plugin command completion coroutine failed", exc_info=True)
                 return None
 
+        # Synchronous callers on the active loop fall back to a bounded worker thread.
+        # Hooks invoked on this compatibility path must not touch loop-bound MCP transports.
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fast-agent-completer")
-        future = executor.submit(lambda: run_coroutine(create_awaitable()))
+        future = executor.submit(
+            lambda: run_coroutine(asyncio.wait_for(create_awaitable(), timeout=timeout))
+        )
         try:
-            return future.result(timeout=self._completion_wait_timeout_seconds)
+            return future.result(timeout=timeout)
         except FuturesTimeoutError:
             future.cancel()
             return None
         except Exception:
+            logger.debug("Plugin command completion worker failed", exc_info=True)
             return None
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
@@ -1667,6 +1685,94 @@ class AgentCompleter(Completer):
 
         uris = self._server_result_list(result, server_name)
         return [str(uri) for uri in uris]
+
+    def _list_mcp_prompt_entries(self) -> list[tuple[str, str, str]]:
+        """Return cached (server_name, prompt_name, description) tuples for the active agent."""
+        cache_key = ("mcp_prompts", self.current_agent)
+        cached = self._completion_cache_get(cache_key)
+        if cached is not None:
+            return [
+                (
+                    str(c.display_text),
+                    c.text,
+                    str(c.display_meta_text),
+                )
+                for c in cached
+            ]
+
+        agent = self._current_agent_object()
+        if agent is None:
+            return []
+
+        from typing import Protocol, runtime_checkable
+
+        @runtime_checkable
+        class _PromptLister(Protocol):
+            async def list_prompts(self) -> Mapping[str, list[Any]]: ...
+
+        if not isinstance(agent, _PromptLister):
+            return []
+
+        raw = self._run_async_completion(agent.list_prompts)
+        if not isinstance(raw, Mapping):
+            return []
+
+        entries: list[tuple[str, str, str]] = []
+        cache_items: list[Completion] = []
+        for server_name, prompts in raw.items():
+            if not isinstance(prompts, list):
+                continue
+            for prompt in prompts:
+                if not prompt.name:
+                    continue
+                desc = " ".join(prompt.description.split()) if prompt.description else ""
+                entries.append((str(server_name), prompt.name, desc))
+                cache_items.append(
+                    Completion(prompt.name, display=str(server_name), display_meta=desc)
+                )
+
+        self._completion_cache_put(cache_key, cache_items)
+        return entries
+
+    def _complete_mcp_prompts(self, partial: str) -> list[Completion]:
+        """Complete attached MCP server prompts for `/prompt <name>`."""
+        entries = self._list_mcp_prompt_entries()
+        if not entries:
+            return []
+
+        reserved = {"list", "load"}
+        name_counts: dict[str, int] = {}
+        for _, prompt_name, _ in entries:
+            name_counts[prompt_name] = name_counts.get(prompt_name, 0) + 1
+
+        completions: list[Completion] = []
+        for server_name, prompt_name, desc in entries:
+            namespaced = f"{server_name}-{prompt_name}"
+            value = (
+                namespaced
+                if name_counts[prompt_name] > 1 or prompt_name.lower() in reserved
+                else prompt_name
+            )
+            if partial and not (
+                starts_with_casefold(value, partial)
+                or starts_with_casefold(prompt_name, partial)
+                or starts_with_casefold(namespaced, partial)
+            ):
+                continue
+            if desc:
+                short_desc = f"{desc[:61]}…" if len(desc) > 62 else desc
+                meta = f"{server_name} · {short_desc}"
+            else:
+                meta = f"MCP prompt ({server_name})"
+            completions.append(
+                Completion(
+                    value,
+                    start_position=-len(partial),
+                    display=value,
+                    display_meta=meta,
+                )
+            )
+        return completions
 
     def _list_mcp_skill_registry_choices(self) -> list[tuple[str, str, int]]:
         agent = self._current_agent_object()
@@ -1938,18 +2044,11 @@ class AgentCompleter(Completer):
 
     async def _list_tool_mention_entries(self) -> tuple[bool, list[Completion]]:
         """Whether the current agent uses PTC, and completions for its functions."""
-        surface = await resolve_tool_mention_surface(self._current_agent_object())
+        surface = await resolve_tool_mention_surface(self._current_agent_object(), refresh=False)
         if surface.programmatic is None:
             return False, []
 
-        attached_servers = list(
-            dict.fromkeys(
-                [
-                    *_attached_mcp_servers_for_completion(self),
-                    *(await self._list_connected_resource_servers()),
-                ]
-            )
-        )
+        attached_servers = _attached_mcp_servers_for_completion(self)
         entries: list[Completion] = []
         for function in sorted(
             surface.programmatic_functions(), key=lambda tool: not tool.deferred
@@ -2423,6 +2522,63 @@ class AgentCompleter(Completer):
             )
         return completions
 
+    def _tasks_command_completions(self, text: str, text_lower: str) -> list[Completion] | None:
+        if not text_lower.startswith("/tasks "):
+            return None
+
+        remainder = text[len("/tasks ") :]
+        completed, partial, raw_partial, _ = self._split_events_commandline(remainder)
+
+        tasks_subcommands: dict[str, str] = {
+            "list": "list active and recent MCP tasks",
+            "status": "refresh and show detailed status/result",
+            "wait": "wait in the foreground (fulfills input_required)",
+            "input": "fulfill outstanding input_required prompts",
+            "cancel": "cooperatively cancel an active task",
+            "wake": "toggle idle-prompt wakeups (on|off)",
+            "clear": "clear finished tasks from history",
+        }
+        if not completed:
+            parts = [partial] if partial else []
+            return list(self._complete_subcommands(parts, remainder, tasks_subcommands))
+
+        subcmd = casefold_text(completed[0])
+        if subcmd in {"status", "wait", "input", "cancel", "wake"} and len(completed) == 1:
+            from fast_agent.mcp.types import McpAgentProtocol
+
+            if self.agent_provider is None or not self.current_agent:
+                return []
+            agent = lookup_agent(self.agent_provider, self.current_agent)
+            if not isinstance(agent, McpAgentProtocol):
+                return []
+            completions: list[Completion] = []
+            for entry in agent.aggregator.tasks.entries():
+                if subcmd in {"input", "cancel"} and entry.is_terminal:
+                    continue
+                if partial and not starts_with_casefold(entry.handle, partial):
+                    continue
+                server = agent.aggregator.server_display_name(entry.server_name)
+                status = "expired" if entry.expired else entry.status
+                completions.append(
+                    Completion(
+                        entry.handle,
+                        start_position=-len(raw_partial),
+                        display=entry.handle,
+                        display_meta=f"{server}/{entry.tool_name} ({status})",
+                    )
+                )
+            return completions
+
+        if subcmd == "wake" and len(completed) == 2:
+            parts = [partial] if partial else []
+            return list(
+                self._complete_subcommands(
+                    parts, partial, {"on": "enable wake", "off": "disable wake"}
+                )
+            )
+
+        return []
+
     def _events_command_completions(self, text: str, text_lower: str) -> list[Completion] | None:
         if not text_lower.startswith("/events "):
             return None
@@ -2432,7 +2588,12 @@ class AgentCompleter(Completer):
 
         if not completed:
             parts = [partial] if partial else []
-            return list(self._complete_subcommands(parts, remainder, _EVENTS_SUBCOMMANDS))
+            subcommands = (
+                {k: v for k, v in _EVENTS_SUBCOMMANDS.items() if k != "select"}
+                if self.live_mode
+                else _EVENTS_SUBCOMMANDS
+            )
+            return list(self._complete_subcommands(parts, remainder, subcommands))
 
         aggregator = self._current_events_aggregator()
         if aggregator is None:
@@ -2605,6 +2766,11 @@ class AgentCompleter(Completer):
         events_completions = self._events_command_completions(text, text_lower)
         if events_completions is not None:
             yield from events_completions
+            return
+
+        tasks_completions = self._tasks_command_completions(text, text_lower)
+        if tasks_completions is not None:
+            yield from tasks_completions
             return
 
         from fast_agent.ui.prompt.completion_sources import command_completions

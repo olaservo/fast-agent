@@ -47,10 +47,18 @@ from fast_agent.llm.provider.openai._stream_capture import (
 )
 from fast_agent.llm.provider.openai.provider_profiles import (
     OpenAIProviderProfile,
+    ProfiledOpenAIProvider,
     move_sampling_fields_to_extra_body,
+    resolve_openai_reasoning_effort,
     resolve_profile_base_url,
 )
 from fast_agent.llm.provider.openai.responses_files import ResponsesFileMixin
+from fast_agent.llm.provider.openai.runtime_context_window import (
+    clamp_outbound_max_tokens,
+    discover_runtime_context_window,
+    has_definitive_runtime_context_window,
+    is_custom_openai_base_url,
+)
 from fast_agent.llm.provider.openai.schema_sanitizer import (
     sanitize_tool_input_schema,
     should_strip_tool_schema_defaults,
@@ -59,7 +67,9 @@ from fast_agent.llm.provider.openai.structured_output import OpenAIStructuredOut
 from fast_agent.llm.provider.openai.tool_notifications import OpenAIToolNotificationMixin
 from fast_agent.llm.provider.reasoning_config import reasoning_setting_from_config
 from fast_agent.llm.provider.streaming_timeouts import (
+    apply_extended_stream_idle_timeout,
     await_stream_start,
+    resolve_extended_stream_start_timeout,
     with_stream_idle_timeout,
 )
 from fast_agent.llm.provider_types import Provider
@@ -214,6 +224,13 @@ class _OpenAIStopResult:
     requested_tool_calls: dict[str, CallToolRequest] | None = None
 
 
+def _openai_streaming_timeout() -> Any:
+    """Per-request timeout for guarded streaming calls where streaming_timeouts owns read deadlines."""
+    from openai import Timeout
+
+    return Timeout(connect=5.0, read=None, write=600.0, pool=600.0)
+
+
 def build_async_openai_client(
     *,
     api_key: str,
@@ -241,6 +258,7 @@ def build_async_openai_client(
         "api_key": "" if no_auth else api_key,
         "base_url": base_url,
         "http_client": http_client,
+        "max_retries": 0,
     }
     if effective_headers:
         kwargs["default_headers"] = dict(effective_headers)
@@ -290,7 +308,35 @@ def build_async_openai_client(
     return client
 
 
+def _build_provider_client(
+    llm: FastAgentLLM,
+    make_http_client: Callable[[], Any],
+    client_cls: Callable[..., AsyncOpenAI] | None = None,
+) -> AsyncOpenAI:
+    from openai import AuthenticationError
+
+    try:
+        no_auth = llm._uses_explicit_no_auth()
+        return build_async_openai_client(
+            api_key="" if no_auth else llm._api_key(),
+            base_url=llm._base_url(),
+            default_headers=llm._default_headers(),
+            http_client=make_http_client(),
+            no_auth=no_auth,
+            isolate_ambient_headers=llm._should_isolate_origin_headers(),
+            strip_authorization_headers=llm._requires_serve_oauth_request_token(),
+            client_cls=client_cls,
+        )
+    except AuthenticationError as e:
+        raise ProviderKeyError(
+            "Invalid OpenAI API key",
+            "The configured OpenAI API key was rejected.\n"
+            "Please check that your API key is valid and not expired.",
+        ) from e
+
+
 class OpenAILLM(
+    ProfiledOpenAIProvider,
     OpenAIStructuredOutputMixin,
     OpenAIToolNotificationMixin,
     ResponsesFileMixin,
@@ -299,12 +345,6 @@ class OpenAILLM(
     # Config section name override (falls back to provider value)
     config_section: str | None = None
     provider_profile: ClassVar[OpenAIProviderProfile | None] = None
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        profile = cls.__dict__.get("provider_profile")
-        if profile is not None and profile.config_section is not None:
-            cls.config_section = profile.config_section
 
     # OpenAI-specific parameter exclusions
     OPENAI_EXCLUDE_FIELDS: ClassVar[set[str]] = {
@@ -328,6 +368,7 @@ class OpenAILLM(
             else (provider if provider is not None else Provider.OPENAI)
         )
         self._reasoning_field: str | None = kwargs.pop("reasoning_field", None)
+        self._replay_reasoning: bool | None = kwargs.pop("replay_reasoning", None)
         kwargs.pop("provider", None)
         super().__init__(provider=resolved_provider, **kwargs)
 
@@ -508,22 +549,25 @@ class OpenAILLM(
         return normalized
 
     def _resolve_reasoning_effort(self) -> str | None:
-        setting = self.reasoning_effort
-        if setting is None:
-            return DEFAULT_REASONING_EFFORT
-        if setting.kind == "effort":
-            return str(setting.value)
-        if setting.kind == "toggle":
-            return None if setting.value is False else DEFAULT_REASONING_EFFORT
-        if setting.kind == "budget":
-            self.logger.warning("Ignoring budget reasoning setting for OpenAI models.")
-            return DEFAULT_REASONING_EFFORT
-        return DEFAULT_REASONING_EFFORT
+        return resolve_openai_reasoning_effort(
+            self, self.reasoning_effort, DEFAULT_REASONING_EFFORT, "OpenAI"
+        )
 
     def _initialize_default_params(self, kwargs: dict) -> RequestParams:
         """Initialize OpenAI-specific default parameters"""
         profile = self.provider_profile
         if profile is None:
+            if self.provider == Provider.OPENAI and not self._is_official_openai_endpoint():
+                chosen_model = self._resolve_default_model_name(
+                    kwargs.get("model"), DEFAULT_OPENAI_MODEL
+                )
+                return RequestParams(
+                    model=chosen_model,
+                    system_prompt=self.instruction,
+                    parallel_tool_calls=True,
+                    max_iterations=DEFAULT_MAX_ITERATIONS,
+                    use_history=True,
+                )
             return self._initialize_default_params_with_model_fallback(kwargs, DEFAULT_OPENAI_MODEL)
 
         if profile.use_model_db_max_tokens:
@@ -555,9 +599,6 @@ class OpenAILLM(
             return self.context.config.openai.base_url
         return None
 
-    def _default_provider_base_url(self) -> str | None:
-        return os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1"
-
     def _provider_default_headers(self) -> dict[str, str] | None:
         """
         Get custom headers from configuration.
@@ -574,25 +615,9 @@ class OpenAILLM(
         Note: The returned client should be used within an async context manager
         to ensure proper cleanup of aiohttp sessions.
         """
-        from openai import AuthenticationError, DefaultAioHttpClient
+        from openai import DefaultAioHttpClient
 
-        try:
-            no_auth = self._uses_explicit_no_auth()
-            return build_async_openai_client(
-                api_key="" if no_auth else self._api_key(),
-                base_url=self._base_url(),
-                default_headers=self._default_headers(),
-                http_client=DefaultAioHttpClient(),
-                no_auth=no_auth,
-                isolate_ambient_headers=self._should_isolate_origin_headers(),
-                strip_authorization_headers=self._requires_serve_oauth_request_token(),
-            )
-        except AuthenticationError as e:
-            raise ProviderKeyError(
-                "Invalid OpenAI API key",
-                "The configured OpenAI API key was rejected.\n"
-                "Please check that your API key is valid and not expired.",
-            ) from e
+        return _build_provider_client(self, DefaultAioHttpClient)
 
     def _emit_tool_notification_fallback(
         self,
@@ -658,7 +683,12 @@ class OpenAILLM(
             self._notify_stream_listeners(StreamChunk(text=normalized_text, is_reasoning=True))
             return reasoning_active
 
-        if reasoning_mode in {"stream", "reasoning_content", "gpt_oss", "openai"}:
+        if reasoning_mode in {
+            "stream",
+            "reasoning_content",
+            "gpt_oss",
+            "openai",
+        }:
             # Emit reasoning as-is
             self._notify_stream_listeners(StreamChunk(text=normalized_text, is_reasoning=True))
             return reasoning_active
@@ -669,10 +699,42 @@ class OpenAILLM(
         """Allow subclasses to suppress streamed reasoning display."""
         return True
 
+    def _effective_openai_base_url(self) -> str | None:
+        base_url = self._base_url()
+        if base_url:
+            return base_url
+        if type(self) is OpenAILLM and self.provider == Provider.OPENAI:
+            return (os.getenv("OPENAI_BASE_URL") or "").strip() or None
+        return None
+
+    def _is_official_openai_endpoint(self) -> bool:
+        if type(self) is not OpenAILLM or self.provider != Provider.OPENAI:
+            return False
+        return not is_custom_openai_base_url(self._effective_openai_base_url())
+
+    def _uses_custom_endpoint_reasoning_shaping(self) -> bool:
+        return self.provider == Provider.GENERIC or (
+            self.provider == Provider.OPENAI and not self._is_official_openai_endpoint()
+        )
+
+    def _custom_endpoint_route_profile(self, model: str | None):
+        if not self._uses_custom_endpoint_reasoning_shaping() or not model:
+            return None
+        from fast_agent.llm.provider.openai.huggingface_router_profiles import (
+            resolve_custom_endpoint_profile,
+        )
+
+        profile_name = (
+            self._resolved_model_spec.profile_name
+            if self._resolved_model_spec is not None and self._resolved_model_matches(model)
+            else None
+        )
+        return resolve_custom_endpoint_profile(model, profile_name=profile_name)
+
     def _preserves_raw_reasoning_history(self, model: str) -> bool:
         """Return whether provider history must replay raw reasoning deltas."""
-        del model
-        return False
+        profile = self._custom_endpoint_route_profile(model)
+        return profile is not None and profile.preserve_raw_reasoning
 
     def _handle_tool_delta(
         self,
@@ -941,14 +1003,13 @@ class OpenAILLM(
         reasoning_active = False
         reasoning_segments = ReasoningTextAccumulator(normalizer=normalize_reasoning_delta)
         raw_reasoning_segments: list[str] = []
-        reasoning_mode = self._get_model_reasoning(model)
+        reasoning_mode = self._effective_reasoning_mode(model)
 
         # For providers/models that emit non-OpenAI deltas, fall back to manual accumulation
         stream_mode = self._get_model_stream_mode(model)
         provider_requires_manual = self.provider in [
             Provider.GENERIC,
             Provider.OPENROUTER,
-            Provider.GOOGLE_OAI,
         ]
         if stream_mode == "manual" or provider_requires_manual:
             return await self._process_stream_manual(stream, model, capture_filename)
@@ -1321,7 +1382,7 @@ class OpenAILLM(
     ) -> tuple[Any, list[str]]:
         """Manual stream processing for providers like Ollama that may not work with ChatCompletionStreamState."""
         state = _ManualOpenAIStreamState()
-        reasoning_mode = self._get_model_reasoning(model)
+        reasoning_mode = self._effective_reasoning_mode(model)
 
         async for chunk in stream:
             _save_stream_chunk(capture_filename, chunk)
@@ -1420,6 +1481,20 @@ class OpenAILLM(
             return None
         return []
 
+    def _uses_extended_stream_timeouts(self) -> bool:
+        return self.provider == Provider.OPENAI and not self._is_official_openai_endpoint()
+
+    def get_request_params(self, request_params: RequestParams | None = None) -> RequestParams:
+        resolved = super().get_request_params(request_params)
+        if self._uses_extended_stream_timeouts():
+            return apply_extended_stream_idle_timeout(resolved)
+        return resolved
+
+    def _stream_start_timeout(self, request_params: RequestParams) -> float | None:
+        if self._uses_extended_stream_timeouts():
+            return resolve_extended_stream_start_timeout(request_params)
+        return request_params.streaming_timeout
+
     async def _create_openai_streaming_response(
         self,
         client: AsyncOpenAI,
@@ -1429,21 +1504,25 @@ class OpenAILLM(
         from openai.types.chat import ChatCompletionMessage
 
         timeout = request.params.streaming_timeout
+        start_timeout = self._stream_start_timeout(request.params)
         streamed = True
         try:
             stream = await await_stream_start(
-                client.chat.completions.create(**request.arguments),
-                timeout_seconds=timeout,
-                timeout_message=f"OpenAI stream did not start within {timeout} seconds.",
+                client.chat.completions.create(
+                    **request.arguments, timeout=_openai_streaming_timeout()
+                ),
+                timeout_seconds=start_timeout,
+                timeout_message=f"OpenAI stream did not start within {start_timeout} seconds.",
             )
         except Exception as error:
             self._record_stream_outcome(
-                None, error=error, model=request.model_name, timeout_seconds=timeout
+                None, error=error, model=request.model_name, timeout_seconds=start_timeout
             )
             raise
         timed_stream = with_stream_idle_timeout(
             stream,
             idle_timeout_seconds=timeout,
+            first_event_timeout_seconds=start_timeout,
         )
         try:
             response, streamed_reasoning = await self._process_stream(
@@ -1468,7 +1547,8 @@ class OpenAILLM(
             )
             response = await await_stream_start(
                 client.chat.completions.create(
-                    **self._prepare_non_streaming_request(request.arguments)
+                    **self._prepare_non_streaming_request(request.arguments),
+                    timeout=_openai_streaming_timeout(),
                 ),
                 timeout_seconds=timeout,
                 timeout_message=(
@@ -1808,6 +1888,61 @@ class OpenAILLM(
         append_retry_channel(retry, [self._empty_completion_retry(diagnostics)])
         return retry
 
+    def _should_probe_runtime_context_window(self) -> bool:
+        if getattr(self, "_runtime_context_window_probed", False):
+            return False
+        if self._explicit_context_window is not None:
+            return False
+        overlay = self._resolved_model_spec.overlay
+        if overlay is not None and overlay.manifest.metadata.context_window is not None:
+            return False
+        if self.provider == Provider.GENERIC:
+            return bool(self._base_url())
+        if self.provider == Provider.OPENAI:
+            return not self._is_official_openai_endpoint() and bool(
+                self._effective_openai_base_url()
+            )
+        return False
+
+    async def _ensure_runtime_context_window(self, model_name: str) -> None:
+        if not self._should_probe_runtime_context_window():
+            self._runtime_context_window_probed = True
+            return
+        base_url = self._effective_openai_base_url()
+        if not base_url:
+            self._runtime_context_window_probed = True
+            return
+        try:
+            api_key = self._api_key()
+        except Exception:
+            api_key = None
+        runtime_window = await discover_runtime_context_window(
+            base_url=base_url,
+            wire_model_name=model_name,
+            api_key=api_key,
+            default_headers=self._default_headers(),
+        )
+        if has_definitive_runtime_context_window(base_url, model_name):
+            self._runtime_context_window_probed = True
+        if runtime_window is None:
+            return
+        db_context_window = self._get_model_context_window(model_name)
+        effective_window = (
+            min(db_context_window, runtime_window)
+            if db_context_window is not None
+            else runtime_window
+        )
+        self._context_window_override = effective_window
+        self._usage_accumulator.set_context_window_size(effective_window)
+
+    def _effective_context_window(self) -> int | None:
+        if self._context_window_override is not None:
+            return self._context_window_override
+        if self._usage_accumulator and self._usage_accumulator.context_window_size is not None:
+            return self._usage_accumulator.context_window_size
+        info = self.model_info
+        return info.context_window if info is not None else None
+
     async def _openai_completion_once(
         self,
         message: list[ChatCompletionMessageParam] | None,
@@ -1817,6 +1952,9 @@ class OpenAILLM(
         """One request, built fresh: finalizing appends the reply to its messages."""
         from openai import APIError
 
+        await self._ensure_runtime_context_window(
+            self._openai_completion_model_name(request_params)
+        )
         request = self._openai_completion_request(message, request_params, tools)
         try:
             completion = await self._run_openai_completion_request(request)
@@ -1893,15 +2031,26 @@ class OpenAILLM(
             "stream_options": {"include_usage": True},  # Required for usage data in streaming
         }
 
+        clamped_max_tokens = (
+            clamp_outbound_max_tokens(
+                request_params.max_tokens,
+                context_window=self._effective_context_window(),
+                messages=messages,
+                tools=tools,
+            )
+            if request_params.max_tokens is not None
+            else None
+        )
+
         if self._reasoning:
             effort = self._resolve_reasoning_effort()
-            if request_params.max_tokens is not None:
-                base_args["max_completion_tokens"] = request_params.max_tokens
+            if clamped_max_tokens is not None:
+                base_args["max_completion_tokens"] = clamped_max_tokens
             if effort:
                 base_args["reasoning_effort"] = effort
         else:
-            if request_params.max_tokens is not None:
-                base_args["max_tokens"] = request_params.max_tokens
+            if clamped_max_tokens is not None:
+                base_args["max_tokens"] = clamped_max_tokens
             if tools:
                 base_args["parallel_tool_calls"] = request_params.parallel_tool_calls
 
@@ -1913,8 +2062,24 @@ class OpenAILLM(
         profile = self.provider_profile
         if profile is not None and profile.extra_body_sampling_keys:
             move_sampling_fields_to_extra_body(arguments, profile.extra_body_sampling_keys)
-        self._apply_configured_reasoning_field(arguments)
+        if self._reasoning_field is not None:
+            self._apply_configured_reasoning_field(arguments)
+        else:
+            self._apply_custom_endpoint_reasoning(arguments)
         return arguments
+
+    def _apply_custom_endpoint_reasoning(self, arguments: dict[str, Any]) -> None:
+        model = arguments.get("model")
+        if not isinstance(model, str):
+            return
+        profile = self._custom_endpoint_route_profile(model)
+        if profile is None or profile.reasoning is None:
+            return
+        profile.reasoning.apply(
+            arguments,
+            setting=self.reasoning_effort,
+            spec=self.reasoning_effort_spec,
+        )
 
     def _apply_configured_reasoning_field(self, arguments: dict[str, Any]) -> None:
         reasoning_field = self._reasoning_field
@@ -1990,17 +2155,53 @@ class OpenAILLM(
         separator = "" if self._preserves_raw_reasoning_history(self._model_name or "") else "\n\n"
         return separator.join(reasoning_texts)
 
+    def _default_unknown_model_reasoning_mode(self) -> str | None:
+        """Fallback reasoning replay mode when a model has no ModelDatabase/overlay entry.
+
+        OpenAI-compatible endpoints (Generic, OpenRouter, TensorZero, custom base_url
+        OpenAILLM, etc.) default to ``"reasoning_content"`` so multi-turn thinking
+        models preserve their reasoning history without requiring a ModelDatabase entry.
+        Official ``api.openai.com`` Chat Completions enforces a strict message schema
+        that rejects unknown ``assistant.reasoning_content`` fields, so it returns
+        ``None`` here (and ``AzureOpenAILLM`` overrides this to ``None`` as well).
+        """
+        if self._is_official_openai_endpoint():
+            return None
+        return "reasoning_content"
+
+    def _effective_reasoning_mode(self, model_name: str | None) -> str | None:
+        params = self._get_model_params(model_name)
+        if params is not None:
+            return params.reasoning
+        overlay = (
+            self._resolved_model_spec.overlay
+            if self._resolved_model_spec is not None and self._resolved_model_matches(model_name)
+            else None
+        )
+        if overlay is not None and "reasoning" in overlay.manifest.metadata.model_fields_set:
+            reasoning = overlay.manifest.metadata.reasoning
+            return None if reasoning == "off" else reasoning
+        return self._default_unknown_model_reasoning_mode()
+
     def _apply_reasoning_replay(
         self,
         openai_msgs: list[ChatCompletionMessageParam],
         msg: PromptMessageExtended,
         reasoning_mode: str | None,
     ) -> None:
+        if msg.role != "assistant":
+            return
+
+        if self._replay_reasoning is False:
+            return
+
         reasoning_text = self._reasoning_channel_text(msg)
         if not reasoning_text:
             return
 
-        if reasoning_mode == "reasoning_content":
+        if reasoning_mode == "reasoning_content" or (
+            self._replay_reasoning is True and reasoning_mode is None
+        ):
             for oai_msg in openai_msgs:
                 # reasoning_content is an OpenAI extension not in the TypedDict
                 cast("dict[str, Any]", oai_msg)["reasoning_content"] = reasoning_text
@@ -2035,7 +2236,7 @@ class OpenAILLM(
 
         converted: list[ChatCompletionMessageParam] = []
         model = self.default_request_params.model
-        reasoning_mode = self._get_model_reasoning(model)
+        reasoning_mode = self._effective_reasoning_mode(model)
 
         for msg in messages:
             # convert_to_openai returns a list of messages

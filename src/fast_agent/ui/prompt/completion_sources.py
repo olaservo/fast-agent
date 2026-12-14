@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from prompt_toolkit.completion import Completion
 
@@ -452,49 +452,25 @@ def _history_webclear_completions(
     ]
 
 
-def _history_load_completions(
-    completer: "AgentCompleter",
-    partial: str,
-) -> list[Completion]:
-    return list(completer._complete_history_files(partial))
+_HISTORY_CLEAR_SUBCOMMANDS: dict[str, str] = {
+    "all": "Clear the full history",
+    "last": "Remove the most recent message",
+}
 
 
-def _history_turn_completions(
-    completer: "AgentCompleter",
-    partial: str,
-) -> list[Completion]:
+def _history_turn_completions(completer: "AgentCompleter", partial: str) -> list[Completion]:
     return list(completer._complete_history_rewind(partial))
-
-
-def _history_clear_completions(
-    _completer: "AgentCompleter",
-    partial: str,
-) -> list[Completion]:
-    subcommands = {
-        "all": "Clear the full history",
-        "last": "Remove the most recent message",
-    }
-    return [
-        Completion(
-            subcmd,
-            start_position=-len(partial),
-            display=subcmd,
-            display_meta=description,
-        )
-        for subcmd, description in subcommands.items()
-        if starts_with_casefold(subcmd, partial)
-    ]
 
 
 _HISTORY_PREFIX_COMPLETION_HANDLERS: tuple[
     tuple[str, HistoryPrefixCompletionHandler],
     ...,
 ] = (
-    ("/history load ", _history_load_completions),
+    ("/history load ", lambda c, p: list(c._complete_history_files(p))),
     ("/history rewind ", _history_turn_completions),
     ("/history detail ", _history_turn_completions),
     ("/history review ", _history_turn_completions),
-    ("/history clear ", _history_clear_completions),
+    ("/history clear ", lambda _c, p: _subcommand_completions(p, _HISTORY_CLEAR_SUBCOMMANDS)),
     ("/history webclear ", _history_webclear_completions),
 )
 
@@ -519,42 +495,35 @@ def _history_command_completions(
     return _subcommand_completions(partial, subcommands)
 
 
-def _warm_command_completions(
-    completer: "AgentCompleter",
+def _static_subcommand_completions(
+    prefix: str,
+    subcommands: dict[str, str],
+    _completer: "AgentCompleter",
     text: str,
     text_lower: str,
 ) -> list[Completion] | None:
-    del completer
-    if not text_lower.startswith("/warm "):
+    if not text_lower.startswith(prefix):
         return None
-
-    return _subcommand_completions(
-        text[len("/warm ") :],
-        {
-            "off": "Stop warming at the idle prompt",
-            "status": "Show settings and recent keep-warm requests",
-            "ping": "Send one keep-warm request now and refresh the cache window",
-        },
-    )
+    return _subcommand_completions(text[len(prefix) :], subcommands)
 
 
-def _compact_command_completions(
-    completer: "AgentCompleter",
-    text: str,
-    text_lower: str,
-) -> list[Completion] | None:
-    del completer
-    if not text_lower.startswith("/compact "):
-        return None
-
-    partial = text[len("/compact ") :]
-    return _subcommand_completions(
-        partial,
-        {
-            "preview": "Show what compaction would keep (no model call)",
-            "prompt": "Show the active compaction prompt",
-        },
-    )
+_warm_command_completions = partial(
+    _static_subcommand_completions,
+    "/warm ",
+    {
+        "off": "Stop warming at the idle prompt",
+        "status": "Show settings and recent keep-warm requests",
+        "ping": "Send one keep-warm request now and refresh the cache window",
+    },
+)
+_compact_command_completions = partial(
+    _static_subcommand_completions,
+    "/compact ",
+    {
+        "preview": "Show what compaction would keep (no model call)",
+        "prompt": "Show the active compaction prompt",
+    },
+)
 
 
 def _prompt_command_completions(
@@ -569,13 +538,17 @@ def _prompt_command_completions(
     if text_lower.startswith("/prompt load "):
         return list(completer._complete_prompt_files(text[len("/prompt load ") :]))
 
-    return _subcommand_completions(
-        partial,
-        {
-            "list": "List or select MCP prompts (default: bare /prompt)",
-            "load": "Load prompt template by file",
-        },
+    completions = completer._complete_mcp_prompts(partial)
+    completions.extend(
+        _subcommand_completions(
+            partial,
+            {
+                "list": "List or select MCP prompts (default: bare /prompt)",
+                "load": "Load prompt template by file",
+            },
+        )
     )
+    return completions
 
 
 def _attach_command_completions(
@@ -733,51 +706,19 @@ def _pipe_delimited_option_values(value_name: str | None) -> tuple[str, ...]:
     return tuple(part for part in value_name.split("|") if part)
 
 
-def _session_resume_prefix_completions(
-    completer: "AgentCompleter",
-    text: str,
-    prefix: str,
-) -> list[Completion]:
-    partial = text[len(prefix) :]
-    return list(completer._complete_session_ids(partial, include_current=False))
-
-
-def _session_delete_prefix_completions(
-    completer: "AgentCompleter",
-    text: str,
-    prefix: str,
-) -> list[Completion]:
-    partial = text[len(prefix) :]
-    return _session_delete_completions(completer, partial)
-
-
-def _session_pin_prefix_completions(
-    completer: "AgentCompleter",
-    text: str,
-    _prefix: str,
-) -> list[Completion]:
-    return _session_pin_completions(completer, text)
-
-
-def _session_export_prefix_completions(
-    completer: "AgentCompleter",
-    text: str,
-    prefix: str,
-) -> list[Completion] | None:
-    partial = text[len(prefix) :]
-    return _session_export_completions(completer, partial)
-
-
 _SESSION_PREFIX_COMPLETION_HANDLERS: tuple[
     tuple[str, SessionPrefixCompletionHandler],
     ...,
 ] = (
-    ("/resume ", _session_resume_prefix_completions),
-    ("/session resume ", _session_resume_prefix_completions),
-    ("/session delete ", _session_delete_prefix_completions),
-    ("/session clear ", _session_delete_prefix_completions),
-    ("/session pin ", _session_pin_prefix_completions),
-    ("/session export ", _session_export_prefix_completions),
+    ("/resume ", lambda c, t, p: list(c._complete_session_ids(t[len(p) :], include_current=False))),
+    (
+        "/session resume ",
+        lambda c, t, p: list(c._complete_session_ids(t[len(p) :], include_current=False)),
+    ),
+    ("/session delete ", lambda c, t, p: _session_delete_completions(c, t[len(p) :])),
+    ("/session clear ", lambda c, t, p: _session_delete_completions(c, t[len(p) :])),
+    ("/session pin ", lambda c, t, _p: _session_pin_completions(c, t)),
+    ("/session export ", lambda c, t, p: _session_export_completions(c, t[len(p) :])),
 )
 
 
@@ -799,119 +740,106 @@ def _session_command_completions(
     return _subcommand_completions(partial, SESSION_COMMAND_COMPLETION_DESCRIPTIONS)
 
 
-def _skills_add_completions(
-    _completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    results.extend(_catalog_option_completions("skills", "add", argument))
-    if not argument:
-        results.extend(_signature_hints("marketplace skill"))
-        results.extend(
-            [
-                _hint_completion("<github-url>", "direct GitHub SKILL.md URL"),
-                _hint_completion("<path>", "direct local SKILL.md file or skill directory"),
-            ]
-        )
-    return results
+def _previous_argument_token(argument: str) -> str:
+    tokens = argument.split()
+    if argument.endswith(" ") and tokens:
+        return tokens[-1]
+    if len(tokens) >= 2:
+        return tokens[-2]
+    return ""
 
 
-def _skills_search_completions(
-    _completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    results.extend(_catalog_option_completions("skills", "search", argument))
-    if not argument:
-        results.extend(
-            [
-                _hint_completion("<query>", "filter available skills by name/description"),
-                _hint_completion("(empty)", "no arg lists all; run /skills available to browse"),
-            ]
-        )
-    return results
-
-
-def _skills_available_completions(
-    _completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    results.extend(_catalog_option_completions("skills", "available", argument))
-    return results
-
-
-def _skills_remove_completions(
-    completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    return _extend_name_or_signature_completions(
-        results,
-        argument,
-        name_completions=completer._complete_local_skill_names(argument),
-        signature_kind="managed skill",
-    )
-
-
-def _skills_update_completions(
-    completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    return _extend_managed_update_completions(
-        results,
-        argument,
-        command_name="skills",
-        all_meta="update all managed skills",
-        name_completions=(
-            completer._complete_local_skill_names(
-                argument,
-                managed_only=True,
-                include_indices=False,
+def _catalog_hint_action(
+    command_name: str,
+    action_name: str,
+    *,
+    signature_kind: str | None = None,
+    extra_hints: tuple[tuple[str, str], ...] = (),
+) -> MarketplaceCompletionHandler:
+    def _handler(
+        completer: "AgentCompleter",
+        argument: str,
+        results: list[Completion],
+    ) -> list[Completion]:
+        prev_tok = _previous_argument_token(argument)
+        cur_tok = _current_argument_token(argument)
+        if command_name == "skills" and prev_tok in ("--registry", "-r"):
+            return _extend_registry_completions(
+                completer,
+                cur_tok,
+                results,
+                registry_completions=completer._complete_skill_registries(cur_tok),
+                include_paths=True,
             )
-        ),
+        if command_name == "skills" and prev_tok == "--skills-dir":
+            results.extend(completer._complete_registry_paths(cur_tok))
+            return results
+        option_completions = _catalog_option_completions(command_name, action_name, argument)
+        if (
+            completer.live_mode
+            and command_name == "skills"
+            and action_name in ("available", "search")
+        ):
+            hidden_flags = {"--page", "--limit", "--compact", "--full"}
+            option_completions = [
+                comp for comp in option_completions if comp.text not in hidden_flags
+            ]
+        results.extend(option_completions)
+        if not argument:
+            if signature_kind is not None:
+                results.extend(_signature_hints(signature_kind))
+            results.extend(_hint_completion(display, meta) for display, meta in extra_hints)
+        return results
+
+    return _handler
+
+
+def _managed_name_action(
+    fetch: Callable[["AgentCompleter", str], Iterable[Completion]],
+    *,
+    signature_kind: str,
+    empty_arg_list: bool = True,
+) -> MarketplaceCompletionHandler:
+    return lambda completer, argument, results: _extend_name_or_signature_completions(
+        results,
+        argument,
+        name_completions=fetch(completer, argument),
+        signature_kind=signature_kind,
+        empty_arg_list=empty_arg_list,
     )
 
 
-def _skills_registry_completions(
-    completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    return _extend_registry_completions(
+def _managed_update_action(
+    command_name: str,
+    all_meta: str,
+    fetch: Callable[["AgentCompleter", str], Iterable[Completion]],
+) -> MarketplaceCompletionHandler:
+    return lambda completer, argument, results: _extend_managed_update_completions(
+        results,
+        argument,
+        command_name=command_name,
+        all_meta=all_meta,
+        name_completions=fetch(completer, argument),
+    )
+
+
+def _registry_action(
+    fetch: Callable[["AgentCompleter", str], Iterable[Completion]],
+    *,
+    include_paths: bool = False,
+) -> MarketplaceCompletionHandler:
+    return lambda completer, argument, results: _extend_registry_completions(
         completer,
         argument,
         results,
-        registry_completions=completer._complete_skill_registries(argument),
-        include_paths=True,
+        registry_completions=fetch(completer, argument),
+        include_paths=include_paths,
     )
 
 
-_SKILLS_COMPLETION_DISPATCH: MarketplaceCompletionDispatch = (
-    (_SKILLS_ADD_ACTIONS, _skills_add_completions),
-    (_SKILLS_AVAILABLE_ACTIONS, _skills_available_completions),
-    (_SKILLS_SEARCH_ACTIONS, _skills_search_completions),
-    (_SKILLS_REMOVE_ACTIONS, _skills_remove_completions),
-    (_SKILLS_UPDATE_ACTIONS, _skills_update_completions),
-    (_SKILLS_REGISTRY_ACTIONS, _skills_registry_completions),
-)
-_skills_command_completions = partial(
-    _marketplace_command_completions,
-    command_name="skills",
-    dispatch=_SKILLS_COMPLETION_DISPATCH,
-)
-
-
-def _cards_add_completions(
-    _completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    results.extend(_catalog_option_completions("packs", "add", argument))
-    if not argument:
-        results.extend(_signature_hints("marketplace card pack"))
-    return results
+def _plugin_scope_from_argument(argument: str) -> Literal["global", "project"] | None:
+    tokens = set(argument.split())
+    return "global" if "--global" in tokens else "project" if "--project" in tokens else None
 
 
 def _cards_publish_completions(
@@ -920,102 +848,11 @@ def _cards_publish_completions(
     results: list[Completion],
 ) -> list[Completion]:
     results.extend(_catalog_option_completions("packs", "publish", argument))
-
     results.extend(
-        list(
-            completer._complete_local_card_pack_names(
-                argument,
-                managed_only=True,
-                include_indices=False,
-            )
+        completer._complete_local_card_pack_names(
+            argument, managed_only=True, include_indices=False
         )
     )
-    return results
-
-
-def _cards_remove_completions(
-    completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    return _extend_name_or_signature_completions(
-        results,
-        argument,
-        name_completions=completer._complete_local_card_pack_names(argument),
-        signature_kind="installed card pack",
-    )
-
-
-def _cards_readme_completions(
-    completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    return _extend_name_or_signature_completions(
-        results,
-        argument,
-        name_completions=completer._complete_local_card_pack_names(argument),
-        signature_kind="installed card pack",
-        empty_arg_list=False,
-    )
-
-
-def _cards_update_completions(
-    completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    return _extend_managed_update_completions(
-        results,
-        argument,
-        command_name="packs",
-        all_meta="update all managed card packs",
-        name_completions=(
-            completer._complete_local_card_pack_names(
-                argument,
-                managed_only=True,
-                include_indices=False,
-            )
-        ),
-    )
-
-
-def _cards_registry_completions(
-    completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    return _extend_registry_completions(
-        completer,
-        argument,
-        results,
-        registry_completions=completer._complete_card_registries(argument),
-    )
-
-
-_CARDS_COMPLETION_DISPATCH: MarketplaceCompletionDispatch = (
-    (_CARDS_ADD_ACTIONS, _cards_add_completions),
-    (_CARDS_REMOVE_ACTIONS, _cards_remove_completions),
-    (_CARDS_README_ACTIONS, _cards_readme_completions),
-    (_CARDS_UPDATE_ACTIONS, _cards_update_completions),
-    (_CARDS_REGISTRY_ACTIONS, _cards_registry_completions),
-    (_CARDS_PUBLISH_ACTIONS, _cards_publish_completions),
-)
-_cards_command_completions = partial(
-    _marketplace_command_completions,
-    command_name="packs",
-    dispatch=_CARDS_COMPLETION_DISPATCH,
-)
-
-
-def _plugins_add_completions(
-    _completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    results.extend(_catalog_option_completions("plugins", "add", argument))
-    if not argument:
-        results.extend(_signature_hints("marketplace plugin"))
     return results
 
 
@@ -1024,17 +861,15 @@ def _plugins_remove_completions(
     argument: str,
     results: list[Completion],
 ) -> list[Completion]:
-    tokens = set(argument.split())
-    scope = "global" if "--global" in tokens else "project" if "--project" in tokens else None
-    partial = _current_argument_token(argument)
+    partial_token = _current_argument_token(argument)
     results.extend(_catalog_option_completions("plugins", "remove", argument))
     return _extend_name_or_signature_completions(
         results,
-        partial,
+        partial_token,
         name_completions=completer._complete_local_plugin_names(
-            partial,
+            partial_token,
             all_scopes=False,
-            scope=scope,
+            scope=_plugin_scope_from_argument(argument),
         ),
         signature_kind="installed plugin",
     )
@@ -1045,46 +880,124 @@ def _plugins_update_completions(
     argument: str,
     results: list[Completion],
 ) -> list[Completion]:
-    tokens = set(argument.split())
-    scope = "global" if "--global" in tokens else "project" if "--project" in tokens else None
-    partial = _current_argument_token(argument)
+    partial_token = _current_argument_token(argument)
     return _extend_managed_update_completions(
         results,
-        partial,
+        partial_token,
         command_name="plugins",
         all_meta="update all managed plugins",
-        name_completions=(
-            completer._complete_local_plugin_names(
-                partial,
-                managed_only=True,
-                include_indices=True,
-                all_scopes=True,
-                unambiguous_names_only=True,
-                scope=scope,
-            )
+        name_completions=completer._complete_local_plugin_names(
+            partial_token,
+            managed_only=True,
+            include_indices=True,
+            all_scopes=True,
+            unambiguous_names_only=True,
+            scope=_plugin_scope_from_argument(argument),
         ),
     )
 
 
-def _plugins_registry_completions(
-    completer: "AgentCompleter",
-    argument: str,
-    results: list[Completion],
-) -> list[Completion]:
-    return _extend_registry_completions(
-        completer,
-        argument,
-        results,
-        registry_completions=completer._complete_plugin_registries(argument),
-        include_paths=True,
-    )
+_SKILLS_COMPLETION_DISPATCH: MarketplaceCompletionDispatch = (
+    (
+        _SKILLS_ADD_ACTIONS,
+        _catalog_hint_action(
+            "skills",
+            "add",
+            signature_kind="marketplace skill",
+            extra_hints=(
+                ("<github-url>", "direct GitHub SKILL.md URL"),
+                ("<path>", "direct local SKILL.md file or skill directory"),
+            ),
+        ),
+    ),
+    (_SKILLS_AVAILABLE_ACTIONS, _catalog_hint_action("skills", "available")),
+    (
+        _SKILLS_SEARCH_ACTIONS,
+        _catalog_hint_action(
+            "skills",
+            "search",
+            extra_hints=(
+                ("<query>", "filter available skills by name/description"),
+                ("(empty)", "no arg lists all; run /skills available to browse"),
+            ),
+        ),
+    ),
+    (
+        _SKILLS_REMOVE_ACTIONS,
+        _managed_name_action(
+            lambda c, a: c._complete_local_skill_names(a),
+            signature_kind="managed skill",
+        ),
+    ),
+    (
+        _SKILLS_UPDATE_ACTIONS,
+        _managed_update_action(
+            "skills",
+            "update all managed skills",
+            lambda c, a: c._complete_local_skill_names(a, managed_only=True, include_indices=False),
+        ),
+    ),
+    (
+        _SKILLS_REGISTRY_ACTIONS,
+        _registry_action(lambda c, a: c._complete_skill_registries(a), include_paths=True),
+    ),
+)
+_skills_command_completions = partial(
+    _marketplace_command_completions,
+    command_name="skills",
+    dispatch=_SKILLS_COMPLETION_DISPATCH,
+)
 
+_CARDS_COMPLETION_DISPATCH: MarketplaceCompletionDispatch = (
+    (
+        _CARDS_ADD_ACTIONS,
+        _catalog_hint_action("packs", "add", signature_kind="marketplace card pack"),
+    ),
+    (
+        _CARDS_REMOVE_ACTIONS,
+        _managed_name_action(
+            lambda c, a: c._complete_local_card_pack_names(a),
+            signature_kind="installed card pack",
+        ),
+    ),
+    (
+        _CARDS_README_ACTIONS,
+        _managed_name_action(
+            lambda c, a: c._complete_local_card_pack_names(a),
+            signature_kind="installed card pack",
+            empty_arg_list=False,
+        ),
+    ),
+    (
+        _CARDS_UPDATE_ACTIONS,
+        _managed_update_action(
+            "packs",
+            "update all managed card packs",
+            lambda c, a: c._complete_local_card_pack_names(
+                a, managed_only=True, include_indices=False
+            ),
+        ),
+    ),
+    (_CARDS_REGISTRY_ACTIONS, _registry_action(lambda c, a: c._complete_card_registries(a))),
+    (_CARDS_PUBLISH_ACTIONS, _cards_publish_completions),
+)
+_cards_command_completions = partial(
+    _marketplace_command_completions,
+    command_name="packs",
+    dispatch=_CARDS_COMPLETION_DISPATCH,
+)
 
 _PLUGINS_COMPLETION_DISPATCH: MarketplaceCompletionDispatch = (
-    (_PLUGINS_ADD_ACTIONS, _plugins_add_completions),
+    (
+        _PLUGINS_ADD_ACTIONS,
+        _catalog_hint_action("plugins", "add", signature_kind="marketplace plugin"),
+    ),
     (_PLUGINS_REMOVE_ACTIONS, _plugins_remove_completions),
     (_PLUGINS_UPDATE_ACTIONS, _plugins_update_completions),
-    (_PLUGINS_REGISTRY_ACTIONS, _plugins_registry_completions),
+    (
+        _PLUGINS_REGISTRY_ACTIONS,
+        _registry_action(lambda c, a: c._complete_plugin_registries(a), include_paths=True),
+    ),
 )
 _plugins_command_completions = partial(
     _marketplace_command_completions,
@@ -1301,11 +1214,16 @@ def _mcp_subcommand_completions(
     if not text_lower.startswith("/mcp "):
         return None
 
+    subcommands = (
+        {k: v for k, v in MCP_TOP_LEVEL_ACTION_DESCRIPTIONS.items() if k not in ("status", "list")}
+        if completer.live_mode
+        else MCP_TOP_LEVEL_ACTION_DESCRIPTIONS
+    )
     _parts, _remainder, results, _needs_subcommand_only = _command_completion_context(
         completer,
         command_name="mcp",
         text=text,
-        subcommands=MCP_TOP_LEVEL_ACTION_DESCRIPTIONS,
+        subcommands=subcommands,
     )
     return results
 
@@ -1639,6 +1557,59 @@ def _process_command_completions(
     )
 
 
+def _image_gen_spec_meta(spec: str) -> str:
+    prefix = spec.split(".", 1)[0].lower() if "." in spec else spec.lower()
+    backend_labels = {
+        "codexresponses": "Codex OAuth · image model",
+        "openai": "OpenAI · image model",
+        "xai": "xAI · image model",
+        "google": "Google · image model",
+    }
+    return backend_labels.get(prefix, "image model")
+
+
+def _image_gen_command_completions(
+    _completer: "AgentCompleter",
+    text: str,
+    text_lower: str,
+) -> list[Completion] | None:
+    prefix = next(
+        (
+            candidate
+            for candidate in ("/image-gen ", "/imagegen ")
+            if text_lower.startswith(candidate)
+        ),
+        None,
+    )
+    if prefix is None:
+        return None
+    partial = text[len(prefix) :].lstrip()
+    if " " in partial:
+        return []
+
+    from fast_agent.tools.image_gen import IMAGE_GEN_AUTO_SPEC, KNOWN_IMAGE_GEN_MODELS
+
+    options: dict[str, str] = {
+        IMAGE_GEN_AUTO_SPEC: "Select default image model for active credentials",
+        "off": "Disable built-in image generation tools",
+        "status": "Show current image generation model",
+    }
+    for spec in KNOWN_IMAGE_GEN_MODELS:
+        options[spec] = _image_gen_spec_meta(spec)
+
+    needle = partial.casefold()
+    return [
+        Completion(
+            cand,
+            start_position=-len(partial),
+            display=cand,
+            display_meta=meta,
+        )
+        for cand, meta in options.items()
+        if not needle or starts_with_casefold(cand, partial) or needle in cand.casefold()
+    ]
+
+
 def command_completions(
     completer: "AgentCompleter",
     text: str,
@@ -1650,6 +1621,7 @@ def command_completions(
         ...,
     ] = (
         _help_command_completions,
+        _image_gen_command_completions,
         _process_command_completions,
         _tools_command_completions,
         _history_command_completions,

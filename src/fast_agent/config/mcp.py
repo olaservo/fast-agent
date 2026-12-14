@@ -137,6 +137,7 @@ class MCPDefaultsSettings(BaseModel):
     protocol_mode: Literal["auto", "modern", "legacy"] = "auto"
     reconnect_on_disconnect: bool = True
     include_instructions: bool = True
+    definition_cache: bool = True
 
     model_config = ConfigDict(extra="forbid")
 
@@ -145,6 +146,8 @@ class MCPClientSettings(BaseModel):
     """MCP client behavior."""
 
     auto_sampling: bool = True
+    task_foreground_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    max_consecutive_wakes: int = Field(default=100, ge=0)
 
     model_config = ConfigDict(extra="forbid")
 
@@ -248,6 +251,9 @@ class MCPServerSettings(BaseModel):
     protocol_mode: Literal["auto", "modern", "legacy"] = "auto"
     """MCP protocol selection: negotiate automatically or force a protocol era."""
 
+    skills: bool | Literal["static_only"] = True
+    """Whether runtime MCP skills from this server are exposed to agents (True, False, or 'static_only')."""
+
     command: str | None = None
     """The command to execute the server (e.g. npx)."""
 
@@ -274,6 +280,12 @@ class MCPServerSettings(BaseModel):
 
     url: str | None = None
     """The URL for the server (e.g. for SSE/SHTTP transport)."""
+
+    disallow_private_networks: bool = False
+    """When True, enforce public HTTPS and block private/loopback DNS answers (unless allowed_local_origins)."""
+
+    allowed_local_origins: list[str] | None = None
+    """Optional normalized loopback origins (e.g. 'http://127.0.0.1:8080') permitted when disallow_private_networks is True."""
 
     connector_id: str | None = None
     """OpenAI Responses provider-managed connector identifier."""
@@ -310,6 +322,9 @@ class MCPServerSettings(BaseModel):
 
     groups: bool = True
     """Whether to negotiate the draft Groups extension (io.modelcontextprotocol/groups) with this server (default: True)."""
+
+    definition_cache: bool = True
+    """Whether to cache tagged MCP tool definitions in memory and on disk (default: True)."""
 
     reconnect_on_disconnect: bool = True
     """Whether to automatically reconnect when the server session is terminated (e.g., 404).
@@ -539,6 +554,7 @@ class MCPSettings(BaseModel):
                 "protocol_mode",
                 "reconnect_on_disconnect",
                 "include_instructions",
+                "definition_cache",
             ):
                 if field not in raw_entry:
                     payload.pop(field, None)

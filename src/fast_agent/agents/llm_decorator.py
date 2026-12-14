@@ -28,19 +28,20 @@ if TYPE_CHECKING:
     from fast_agent.hooks.lifecycle_hook_types import LifecycleHookType
     from fast_agent.session.trajectory import TrajectoryRecord
 
-from mcp import ListToolsResult, Tool
 from mcp_types import (
     CallToolResult,
     ContentBlock,
     EmbeddedResource,
     GetPromptResult,
     ImageContent,
+    ListToolsResult,
     Prompt,
     PromptMessage,
     ReadResourceResult,
     ResourceLink,
     TextContent,
     TextResourceContents,
+    Tool,
 )
 from opentelemetry import trace
 from pydantic import BaseModel
@@ -81,6 +82,7 @@ from fast_agent.utils.count_display import plural_label
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 LLM = TypeVar("LLM", bound=FastAgentLLMProtocol)
+_ReactiveResultT = TypeVar("_ReactiveResultT")
 
 
 logger = get_logger(__name__)
@@ -770,6 +772,19 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         response = await self.generate(message, request_params)
         return response.last_text() or ""
 
+    def _normalize_request(
+        self,
+        messages: str
+        | PromptMessage
+        | PromptMessageExtended
+        | Sequence[str | PromptMessage | PromptMessageExtended],
+        request_params: RequestParams | None,
+    ) -> tuple[list[PromptMessageExtended], RequestParams | None]:
+        normalized = normalize_to_extended_list(messages)
+        return normalized, self.llm.get_request_params(
+            request_params
+        ) if self.llm else request_params
+
     async def generate(
         self,
         messages: str
@@ -797,11 +812,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             The LLM's response as a PromptMessageExtended
         """
-        # Normalize all input types to a list of PromptMessageExtended
-        multipart_messages = normalize_to_extended_list(messages)
-        final_request_params = (
-            self.llm.get_request_params(request_params) if self.llm else request_params
-        )
+        multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
         with self._tracer.start_as_current_span(f"Agent: '{self._name}' generate"):
             return await self.generate_impl(multipart_messages, final_request_params, tools)
@@ -827,7 +838,11 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             The LLM's response as a PromptMessageExtended
         """
-        response, _ = await self._generate_with_summary(messages, request_params, tools)
+        response, _ = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._generate_with_summary(messages, request_params, tools),
+        )
         return response
 
     async def apply_prompt_template(
@@ -928,11 +943,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             A tuple of (parsed model instance or None, assistant response message)
         """
-        # Normalize all input types to a list of PromptMessageExtended
-        multipart_messages = normalize_to_extended_list(messages)
-        final_request_params = (
-            self.llm.get_request_params(request_params) if self.llm else request_params
-        )
+        multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
         with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured"):
             return await self.structured_impl(multipart_messages, model, final_request_params)
@@ -949,10 +960,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         Apply the prompt and return structured JSON validated against a raw schema.
         """
-        multipart_messages = normalize_to_extended_list(messages)
-        final_request_params = (
-            self.llm.get_request_params(request_params) if self.llm else request_params
-        )
+        multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
         with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured_schema"):
             return await self.structured_schema_impl(
@@ -982,7 +990,11 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             A tuple of (parsed model instance or None, assistant response message)
         """
-        result, _ = await self._structured_with_summary(messages, model, request_params)
+        result, _ = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._structured_with_summary(messages, model, request_params),
+        )
         return result
 
     async def structured_schema_impl(
@@ -994,10 +1006,158 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         Implementation method for structured_schema.
         """
-        result, _ = await self._structured_schema_via_generate_with_summary(
-            messages, schema, request_params
+        result, _ = await self._with_reactive_compaction(
+            messages,
+            request_params,
+            lambda: self._structured_schema_via_generate_with_summary(
+                messages, schema, request_params
+            ),
         )
         return result
+
+    async def _with_reactive_compaction(
+        self,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None,
+        op: Callable[[], Awaitable[_ReactiveResultT]],
+    ) -> _ReactiveResultT:
+        """Run an LLM operation with one-shot reactive compaction recovery on overflow."""
+        try:
+            return await op()
+        except Exception as exc:
+            if not await self._try_reactive_compaction(exc, messages, request_params):
+                raise
+            return await op()
+
+    async def _try_reactive_compaction(
+        self,
+        error: Exception,
+        messages: list[PromptMessageExtended],
+        request_params: RequestParams | None = None,
+    ) -> bool:
+        """Attempt a single reactive compaction pass after an HTTP 400 context overflow.
+
+        Returns True when compaction succeeded and the caller should retry once;
+        returns False to let the original HTTP 400 propagate unchanged.
+        """
+        from fast_agent.config import CompactionSettings
+        from fast_agent.context import get_current_context
+        from fast_agent.history.compaction import (
+            MID_TURN_RECENT_TOOL_EXCHANGES,
+            CompactionError,
+            CompactionSkipped,
+            compact_conversation,
+            estimate_tokens,
+            persist_compacted_session,
+        )
+        from fast_agent.llm.compaction_support import (
+            COMPACT_AT_MIN_TOKENS,
+            CompactionSupport,
+            extract_context_limit_from_error,
+            is_context_length_overflow_error,
+            resolve_compaction_support,
+        )
+
+        if not is_context_length_overflow_error(error):
+            return False
+        if self.config.tool_only:
+            return False
+
+        llm = self.llm
+        if llm is None:
+            return False
+
+        final_request_params = llm.get_request_params(request_params)
+        use_history = (
+            final_request_params.use_history
+            if final_request_params is not None
+            else self.config.use_history
+        )
+        if not use_history:
+            return False
+
+        config = self.context.config if self.context else None
+        if config is None:
+            current = get_current_context()
+            config = current.config if current else None
+        settings = config.compaction if config is not None else None
+
+        explicit_client = getattr(llm, "_compaction_mode", None) == "client"
+        explicit_compact_at = llm.compact_at_override is not None
+        if settings is None:
+            if not (explicit_client or explicit_compact_at):
+                return False
+            settings = CompactionSettings()
+        elif not (settings.auto or explicit_client or explicit_compact_at):
+            return False
+
+        sanitized_messages, _ = self._sanitize_messages_for_llm(messages)
+        is_mid_turn = any(bool(msg.tool_results) for msg in sanitized_messages)
+        pending_context_tokens = estimate_tokens(sanitized_messages)
+
+        # Adaptive window ratchet: if the provider overflowed below our known
+        # window (or reported a smaller max_model_len), ratchet down so this
+        # compaction and future turns stay below the real ceiling.
+        usage = self.usage_accumulator
+        current_window = (
+            usage.context_window_size
+            if usage is not None
+            else getattr(llm, "_context_window_override", None)
+        )
+        observed_prompt_tokens = (
+            max(
+                (usage.current_context_tokens or 0) if usage else 0,
+                estimate_tokens(self._message_history),
+            )
+            + pending_context_tokens
+        )
+        reported_limit = extract_context_limit_from_error(error)
+        ratcheted_window: int | None = None
+        if reported_limit is not None:
+            if current_window is None or reported_limit < current_window:
+                ratcheted_window = reported_limit
+        elif observed_prompt_tokens >= COMPACT_AT_MIN_TOKENS and (
+            current_window is None or observed_prompt_tokens < current_window
+        ):
+            ratcheted_window = observed_prompt_tokens
+
+        if ratcheted_window is not None:
+            if hasattr(llm, "_context_window_override"):
+                llm_any: Any = llm
+                llm_any._context_window_override = ratcheted_window
+            if usage is not None:
+                usage.set_context_window_size(ratcheted_window)
+
+        reactive_settings = (
+            settings.model_copy(update={"strategy": "client"})
+            if resolve_compaction_support(llm, settings) is CompactionSupport.IN_REQUEST
+            else settings
+        )
+
+        try:
+            await compact_conversation(
+                self,
+                settings=reactive_settings,
+                recent_tool_exchanges=MID_TURN_RECENT_TOOL_EXCHANGES if is_mid_turn else None,
+                pending_context_tokens=pending_context_tokens,
+                trigger="reactive_overflow",
+            )
+        except (CompactionSkipped, CompactionError) as exc:
+            logger.warning(
+                "Reactive compaction could not recover from context overflow",
+                data={"agent": self.name, "reason": str(exc)},
+            )
+            return False
+        except Exception:
+            logger.exception("Reactive compaction failed; surfacing original overflow error")
+            return False
+
+        try:
+            await persist_compacted_session(self)
+        except Exception:
+            logger.debug("Failed to persist session after reactive compaction", exc_info=True)
+
+        return True
 
     async def _generate_with_summary(
         self,
@@ -1064,6 +1224,9 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
                 pass
         return structured_result, call_ctx.summary
 
+    async def _list_cached_tools(self) -> ListToolsResult:
+        return await self.list_tools()
+
     async def warm_prompt_cache(
         self,
         request_params: RequestParams | None = None,
@@ -1078,7 +1241,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         if not any(message.role == "assistant" for message in call_ctx.full_history):
             raise PromptCacheWarmError("Nothing to keep warm: the conversation is empty.")
         if tools is None:
-            tools = (await self.list_tools()).tools
+            tools = (await self._list_cached_tools()).tools
         return await self._require_llm().warm_cache(
             call_ctx.full_history, call_ctx.call_params, tools
         )

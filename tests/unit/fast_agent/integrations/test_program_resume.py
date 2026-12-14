@@ -25,13 +25,19 @@ from fast_agent.integrations.program_resume import (
     format_program_resume,
     format_program_resume_clear,
 )
-from fast_agent.session.session_manager import Session, SessionInfo
+from fast_agent.session.snapshot import (
+    SessionAgentSnapshot,
+    SessionContinuationSnapshot,
+    SessionSnapshot,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
     from fast_agent.cli.runtime.run_request import AgentRunRequest
+    from fast_agent.interfaces import AgentProtocol
+    from fast_agent.session.session_manager import Session, SessionManager
 
 
 class TtyStream(io.StringIO):
@@ -314,18 +320,22 @@ def test_capture_strips_token_and_lifecycle_reports_refreshes_and_preserves_on_d
     empty_session = cast(
         "Session",
         SimpleNamespace(
-            info=SessionInfo(name="empty-1", created_at=now, last_activity=now, history_files=[])
+            session_id="empty-1",
+            snapshot=SessionSnapshot(session_id="empty-1", created_at=now, last_activity=now),
         ),
     )
     saved_session = cast(
         "Session",
         SimpleNamespace(
-            info=SessionInfo(
-                name="2611260946-abc123",
+            session_id="2611260946-abc123",
+            snapshot=SessionSnapshot(
+                session_id="2611260946-abc123",
                 created_at=now,
                 last_activity=now,
-                history_files=["history_agent.json"],
-            )
+                continuation=SessionContinuationSnapshot(
+                    agents={"agent": SessionAgentSnapshot(history_file="history_agent.json")}
+                ),
+            ),
         ),
     )
 
@@ -381,3 +391,75 @@ def test_disable_env_suppresses_output_while_still_stripping_token(
     )
     program_resume.report_program_resume_session("sess-1")
     assert resume_terminal.getvalue() == ""
+
+
+@pytest.mark.asyncio
+async def test_interactive_send_reports_program_resume_after_first_turn_saves_history(
+    monkeypatch: pytest.MonkeyPatch,
+    resume_terminal: TtyStream,
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.llm_agent import LlmAgent
+    from fast_agent.core.agent_app import AgentApp
+    from fast_agent.ui.interactive_prompt import InteractivePrompt
+
+    monkeypatch.setenv(PROGRAM_RESUME_TOKEN_ENV, "secret-token-0123456789abcdef")
+    program_resume.capture_program_resume_token()
+    program_resume.configure_program_resume(
+        lambda sid: (
+            ProgramResumeCommand(argv=("fast-agent", "go", "--resume", sid), cwd=str(tmp_path))
+            if sid
+            else None
+        )
+    )
+
+    now = datetime.now(timezone.utc)
+    session = SimpleNamespace(
+        session_id="2612011743-turn1",
+        snapshot=SessionSnapshot(
+            session_id="2612011743-turn1",
+            created_at=now,
+            last_activity=now,
+        ),
+        set_last_user_prompt=lambda _msg: "hello",
+    )
+    session_manager = SimpleNamespace(current_session=session)
+
+    app = AgentApp({"agent": cast("AgentProtocol", LlmAgent(AgentConfig("agent")))})
+
+    async def _fake_send_interactive_message(
+        message,
+        agent_name,
+        *,
+        request_params=None,
+        show_usage=True,
+        session_manager=None,
+        reraise_turn_failure: bool = False,
+    ) -> str:
+        del message, agent_name, request_params, show_usage, session_manager, reraise_turn_failure
+        # Simulate harness persistence writing history during Turn 1 without invoking
+        # save_session_history's report_session call.
+        session.snapshot.continuation.agents["agent"] = SessionAgentSnapshot(
+            history_file="history_agent.json"
+        )
+        return "ok"
+
+    async def _fake_prompt_loop(self, *, send_func, **kwargs) -> str:
+        del self, kwargs
+        return await send_func("hello", "agent")
+
+    monkeypatch.setattr(app, "_send_interactive_message", _fake_send_interactive_message)
+    monkeypatch.setattr(InteractivePrompt, "prompt_loop", _fake_prompt_loop)
+
+    await app.interactive(
+        agent_name="agent",
+        session_manager=cast("SessionManager", session_manager),
+    )
+
+    records = _parse_7577(resume_terminal.getvalue())
+    assert len(records) == 1
+    assert _decode_argv(records[0]["argv"]) == ["fast-agent", "go", "--resume", "2612011743-turn1"]

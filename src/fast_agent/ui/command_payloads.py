@@ -52,11 +52,25 @@ class EventsCommand(CommandBase):
 
 
 @dataclass(frozen=True, slots=True)
+class TasksCommand(CommandBase):
+    argument: str | None = None
+    kind: Literal["tasks"] = "tasks"
+
+
+@dataclass(frozen=True, slots=True)
 class A2ACommand(CommandBase):
     action: str
     argument: str | None
     error: str | None = None
     kind: Literal["a2a_command"] = "a2a_command"
+
+
+@dataclass(frozen=True, slots=True)
+class ImageGenCommand(CommandBase):
+    action: Literal["sheet", "status", "off", "set", "help"] = "sheet"
+    spec: str | None = None
+    error: str | None = None
+    kind: Literal["image_gen"] = "image_gen"
 
 
 @dataclass(frozen=True, slots=True)
@@ -513,7 +527,9 @@ CommandPayload = (
     | EnvironmentCommand
     | ProcessCommand
     | EventsCommand
+    | TasksCommand
     | A2ACommand
+    | ImageGenCommand
     | CheckCommand
     | CommandsCommand
     | McpListCommand

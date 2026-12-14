@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.interfaces import AgentBackedToolProvider
@@ -20,6 +20,7 @@ from fast_agent.mcp.prompts.prompt_load import (
 from fast_agent.ptc.catalog import PtcBindings
 
 from .snapshot import (
+    ImageGenSessionAgent,
     PtcBindingsRestorer,
     PtcSessionAgent,
     PtcStoreProvider,
@@ -28,9 +29,10 @@ from .snapshot import (
     SessionHttpMcpServerSnapshot,
     SessionRequestSettingsSnapshot,
     SessionSnapshot,
+    StoredSession,
     is_credential_free_http_mcp_url,
     load_session_snapshot,
-    snapshot_from_session_info,
+    set_session_receipt_watermark,
 )
 
 if TYPE_CHECKING:
@@ -40,6 +42,8 @@ if TYPE_CHECKING:
     from fast_agent.session.snapshot import SessionGitSnapshot
 
     from .session_manager import Session
+
+type HydratableSession = Session | StoredSession
 
 
 DEFAULT_RESTORE_EVENT_MAX_AGE_MS = 24 * 60 * 60 * 1000
@@ -72,7 +76,7 @@ class SessionHydrationWarning:
 
 @dataclass(slots=True)
 class SessionHydrationResult:
-    session: Session
+    session: HydratableSession
     snapshot: SessionSnapshot
     loaded_agents: dict[str, Path]
     restored_prompts: dict[str, str]
@@ -113,26 +117,6 @@ class _McpAttachCapable(Protocol):
     def list_attached_mcp_servers(self) -> list[str]: ...
 
 
-@runtime_checkable
-class _EventSubscriptionRestoreCapable(Protocol):
-    def list_attached_mcp_servers(self) -> list[str]: ...
-
-    async def restore_event_subscription(
-        self,
-        server_name: str,
-        name: str,
-        arguments: dict[str, Any] | None = None,
-        *,
-        wake: bool = False,
-        once: bool = False,
-        min_poll_ms: int | None = None,
-        origin: Literal["user", "declared", "model"] = "user",
-        cursor: str | None = None,
-        max_age_ms: int | None = None,
-        delivery: Literal["poll", "push"] | None = None,
-    ) -> object: ...
-
-
 def _git_state_changes(persisted: "SessionGitSnapshot", captured: "GitMetadata") -> list[str]:
     changes: list[str] = []
     if persisted.repository_root != captured.repository_root:
@@ -163,7 +147,7 @@ class SessionHydrator:
     async def hydrate_session(
         self,
         *,
-        session: Session,
+        session: HydratableSession,
         agents: Mapping[str, AgentProtocol],
         fallback_agent_name: str | None,
         policy: SessionHydrationPolicy | None = None,
@@ -172,7 +156,7 @@ class SessionHydrator:
         snapshot = self._load_snapshot(session=session, warnings=warnings)
         if not snapshot.execution.resumable:
             raise NonResumableSessionError(snapshot.session_id)
-        warnings.extend(self._git_state_warnings(snapshot))
+        warnings.extend(await asyncio.to_thread(self._git_state_warnings, snapshot))
         agent_snapshots = self._select_agent_snapshots(
             session=session,
             snapshot=snapshot,
@@ -181,6 +165,9 @@ class SessionHydrator:
         )
         effective_policy = policy or SessionHydrationPolicy()
         state = _HydrationState(warnings=warnings)
+        # hc child usage already attributed to sealed receipts must stay attributed.
+        if not isinstance(session, StoredSession):
+            set_session_receipt_watermark(session, snapshot.analysis.receipt_watermark)
 
         if effective_policy.restore_runtime_state:
             for name, agent in agents.items():
@@ -203,6 +190,32 @@ class SessionHydrator:
                                 agent_name=name,
                             )
                         )
+                else:
+                    from fast_agent.mcp.types import McpAgentProtocol
+
+                    if isinstance(agent, McpAgentProtocol):
+                        aggregator = getattr(agent, "aggregator", None)
+                        has_tracked_tasks = getattr(aggregator, "has_tracked_tasks", None)
+                        if (
+                            aggregator is not None
+                            and callable(has_tracked_tasks)
+                            and has_tracked_tasks()
+                        ):
+                            try:
+                                task_reset = aggregator.tasks.reset()
+                                if inspect.isawaitable(task_reset):
+                                    await task_reset
+                            except Exception as exc:
+                                warnings.append(
+                                    SessionHydrationWarning(
+                                        code="mcp-task-reset-failed",
+                                        message=(
+                                            f"Failed to reset tracked MCP tasks for agent "
+                                            f"'{name}': {exc}"
+                                        ),
+                                        agent_name=name,
+                                    )
+                                )
 
         for agent_name, agent_snapshot in agent_snapshots.items():
             await self._hydrate_agent(
@@ -265,7 +278,7 @@ class SessionHydrator:
     async def _hydrate_agent(
         self,
         *,
-        session: Session,
+        session: HydratableSession,
         snapshot: SessionSnapshot,
         agent_name: str,
         agent_snapshot: SessionAgentSnapshot,
@@ -318,7 +331,7 @@ class SessionHydrator:
 
     @staticmethod
     def _restore_agent_shell(
-        session: Session,
+        session: HydratableSession,
         snapshot: SessionSnapshot,
         agent: AgentProtocol,
         agent_name: str,
@@ -340,7 +353,7 @@ class SessionHydrator:
         ):
             reason = "ACP sessions require current client authorization"
         elif (
-            session.manager is None
+            isinstance(session, StoredSession)
             or (saved_cwd := snapshot.continuation.cwd) is None
             or Path(saved_cwd).expanduser().resolve() != session.manager.workspace_dir
         ):
@@ -413,7 +426,7 @@ class SessionHydrator:
 
     @staticmethod
     def _restore_agent_ptc_store(
-        session: Session,
+        session: HydratableSession,
         agent: AgentProtocol,
         agent_name: str,
         agent_snapshot: SessionAgentSnapshot,
@@ -441,7 +454,7 @@ class SessionHydrator:
 
     async def _restore_agent_transcript(
         self,
-        session: Session,
+        session: HydratableSession,
         agent_name: str,
         agent: AgentProtocol,
         agent_snapshot: SessionAgentSnapshot,
@@ -520,7 +533,15 @@ class SessionHydrator:
                 )
             )
         else:
-            state.restored_prompts[agent_name] = agent.instruction
+            restored_instruction = agent.instruction
+            state.restored_prompts[agent_name] = restored_instruction
+            default_params = getattr(getattr(agent, "config", None), "default_request_params", None)
+            if default_params is not None:
+                default_params.system_prompt = restored_instruction
+            llm = getattr(agent, "llm", None)
+            llm_params = getattr(llm, "default_request_params", None) if llm is not None else None
+            if llm_params is not None:
+                llm_params.system_prompt = restored_instruction
 
     async def _restore_runtime_state(
         self,
@@ -556,13 +577,40 @@ class SessionHydrator:
                     agent_name=agent_name,
                 )
             )
+        self._restore_image_gen(agent, agent_name, agent_snapshot, warnings)
         self._restore_agent_request_settings(agent, agent_name, agent_snapshot, warnings)
         self._restore_agent_capability_mode(agent, agent_name, agent_snapshot, warnings)
         await self._restore_mcp_attachments(agent, agent_name, agent_snapshot, warnings)
         await self._restore_event_subscriptions(
             agent, agent_name, agent_snapshot, warnings, usage_notices
         )
+        await self._restore_mcp_tasks(agent, agent_name, agent_snapshot, warnings, usage_notices)
         self._restore_agent_tool_attachments(agent, agent_name, agent_snapshot, agents, warnings)
+
+    @staticmethod
+    def _restore_image_gen(
+        agent: AgentProtocol,
+        agent_name: str,
+        agent_snapshot: SessionAgentSnapshot,
+        warnings: list[SessionHydrationWarning],
+    ) -> None:
+        """Re-apply an image generation choice made with /image-gen, after the model is restored."""
+        saved = agent_snapshot.image_gen
+        if saved is None or not isinstance(agent, ImageGenSessionAgent):
+            return
+        try:
+            agent.set_image_gen(None if saved == "off" else saved)
+        except Exception as exc:
+            warnings.append(
+                SessionHydrationWarning(
+                    code="image-gen-restore-failed",
+                    message=(
+                        f"Agent {agent_name!r} used image generation ({saved}), which could not "
+                        f"be restored: {exc}"
+                    ),
+                    agent_name=agent_name,
+                )
+            )
 
     async def _restore_agent_model(
         self,
@@ -753,6 +801,109 @@ class SessionHydrator:
             protocol_mode=entry.protocol_mode,
         )
 
+    async def _restore_mcp_tasks(
+        self,
+        agent: AgentProtocol,
+        agent_name: str,
+        agent_snapshot: SessionAgentSnapshot,
+        warnings: list[SessionHydrationWarning],
+        usage_notices: list[str],
+    ) -> None:
+        from fast_agent.mcp.types import McpAgentProtocol
+
+        if not isinstance(agent, McpAgentProtocol):
+            return
+
+        if agent_snapshot.mcp_task_next_handle > 1:
+            agent.aggregator.tasks.advance_next_handle_num(agent_snapshot.mcp_task_next_handle)
+
+        if not agent_snapshot.mcp_tasks:
+            return
+
+        attached = set(agent.list_attached_mcp_servers())
+        restored_count = 0
+        wake_count = 0
+        for entry in agent_snapshot.mcp_tasks:
+            is_pending_terminal = entry.pending_wake and (
+                entry.expired or entry.status in {"completed", "failed", "cancelled"}
+            )
+            if not is_pending_terminal:
+                if entry.server not in attached:
+                    warnings.append(
+                        SessionHydrationWarning(
+                            code="mcp-task-restore-failed",
+                            message=(
+                                f"Could not restore MCP task '{entry.handle}' ({entry.tool_name}) on "
+                                f"server '{entry.server}' for agent '{agent_name}': server is not attached."
+                            ),
+                            agent_name=agent_name,
+                            ref=f"{entry.server}/{entry.tool_name}",
+                        )
+                    )
+                    continue
+                current_identity = agent.aggregator.server_identity(entry.server)
+                if (
+                    entry.server_identity is None
+                    or current_identity is None
+                    or current_identity != entry.server_identity
+                ):
+                    warnings.append(
+                        SessionHydrationWarning(
+                            code="mcp-task-restore-failed",
+                            message=(
+                                f"Could not restore MCP task '{entry.handle}' ({entry.tool_name}) on "
+                                f"server '{entry.server}' for agent '{agent_name}': "
+                                "attached server endpoint does not match saved task identity."
+                            ),
+                            agent_name=agent_name,
+                            ref=f"{entry.server}/{entry.tool_name}",
+                        )
+                    )
+                    continue
+            try:
+                agent.aggregator.tasks.restore_entry(
+                    handle=entry.handle,
+                    remote_task_id=entry.remote_task_id,
+                    server_name=entry.server,
+                    tool_name=entry.tool_name,
+                    status=entry.status,
+                    status_message=entry.status_message,
+                    created_at=entry.created_at,
+                    last_updated_at=entry.last_updated_at,
+                    ttl_ms=entry.ttl_ms,
+                    poll_interval_ms=entry.poll_interval_ms,
+                    wake=entry.wake,
+                    answered_input_keys=entry.answered_input_keys,
+                    server_identity=entry.server_identity,
+                    expired=entry.expired,
+                    terminal_detail=entry.terminal_detail,
+                    terminal_is_error=entry.terminal_is_error,
+                    terminal_result=entry.terminal_result,
+                    terminal_error=entry.terminal_error,
+                    pending_wake=entry.pending_wake,
+                )
+            except Exception as exc:
+                warnings.append(
+                    SessionHydrationWarning(
+                        code="mcp-task-restore-failed",
+                        message=(
+                            f"Failed to restore MCP task '{entry.handle}' ({entry.tool_name}) on "
+                            f"server '{entry.server}' for agent '{agent_name}': {exc}"
+                        ),
+                        agent_name=agent_name,
+                        ref=f"{entry.server}/{entry.tool_name}",
+                    )
+                )
+                continue
+            restored_count += 1
+            if entry.wake:
+                wake_count += 1
+
+        if restored_count > 0:
+            noun = "task" if restored_count == 1 else "tasks"
+            wake_note = f" ({wake_count} wake-enabled)" if wake_count > 0 else ""
+            usage_notices.append(f"Restored {restored_count} MCP {noun}{wake_note}.")
+
     async def _restore_event_subscriptions(
         self,
         agent: AgentProtocol,
@@ -761,9 +912,9 @@ class SessionHydrator:
         warnings: list[SessionHydrationWarning],
         usage_notices: list[str],
     ) -> None:
-        if not agent_snapshot.event_subscriptions or not isinstance(
-            agent, _EventSubscriptionRestoreCapable
-        ):
+        from fast_agent.mcp.types import McpAgentProtocol
+
+        if not agent_snapshot.event_subscriptions or not isinstance(agent, McpAgentProtocol):
             return
 
         attached = set(agent.list_attached_mcp_servers())
@@ -785,14 +936,12 @@ class SessionHydrator:
                 continue
             arguments = dict(entry.arguments)
             origin = entry.origin
-            is_declared_event = getattr(agent, "is_declared_event", None)
-            if callable(is_declared_event):
-                if is_declared_event(entry.server, entry.name, arguments):
-                    origin = "declared"
-                elif origin == "declared":
-                    origin = "user"
+            if agent.aggregator.is_declared_event(entry.server, entry.name, arguments):
+                origin = "declared"
+            elif origin == "declared":
+                origin = "user"
             try:
-                await agent.restore_event_subscription(
+                await agent.aggregator.restore_event_subscription(
                     entry.server,
                     entry.name,
                     arguments,
@@ -942,6 +1091,10 @@ class SessionHydrator:
 
         for overlay in registry.overlays:
             if overlay.manifest_path.expanduser().resolve() == overlay_path:
+                if agent_snapshot.model_spec:
+                    _, sep, query = agent_snapshot.model_spec.strip().partition("?")
+                    if sep and query:
+                        return f"{overlay.name}?{query}"
                 return overlay.name
 
         warnings.append(
@@ -1063,27 +1216,18 @@ class SessionHydrator:
     def _load_snapshot(
         self,
         *,
-        session: Session,
+        session: HydratableSession,
         warnings: list[SessionHydrationWarning],
     ) -> SessionSnapshot:
+        del warnings
         snapshot_path = session.directory / "session.json"
-        try:
-            with snapshot_path.open(encoding="utf-8") as handle:
-                return load_session_snapshot(json.load(handle))
-        except Exception as exc:
-            warnings.append(
-                SessionHydrationWarning(
-                    code="snapshot-load-fallback",
-                    message=f"Falling back to compatibility session info while loading snapshot: {exc}",
-                    ref=str(snapshot_path),
-                )
-            )
-            return snapshot_from_session_info(session.info)
+        with snapshot_path.open(encoding="utf-8") as handle:
+            return load_session_snapshot(json.load(handle))
 
     def _select_agent_snapshots(
         self,
         *,
-        session: Session,
+        session: HydratableSession,
         snapshot: SessionSnapshot,
         agents: Mapping[str, AgentProtocol],
         fallback_agent_name: str | None,
@@ -1091,21 +1235,25 @@ class SessionHydrator:
         if snapshot.continuation.agents:
             return snapshot.continuation.agents
 
-        metadata = session.info.metadata
-        history_map = metadata.get("last_history_by_agent") if isinstance(metadata, dict) else None
-        if isinstance(history_map, Mapping) and history_map:
-            return snapshot_from_session_info(session.info).continuation.agents
-
         fallback_name = fallback_agent_name if fallback_agent_name in agents else None
         if fallback_name is None:
             fallback_name = next(iter(agents), None)
         if fallback_name is None:
             return {}
 
-        history_path = session.latest_history_path(fallback_name)
+        history_path = self._fallback_history_path(session, fallback_name)
         if history_path is None or not history_path.exists():
             return {}
         return {fallback_name: SessionAgentSnapshot(history_file=history_path.name)}
+
+    @staticmethod
+    def _fallback_history_path(
+        session: HydratableSession,
+        agent_name: str,
+    ) -> Path | None:
+        from .session_manager import latest_history_path_for_session
+
+        return latest_history_path_for_session(session.directory, session.snapshot, agent_name)
 
     def _resolve_active_agent(
         self,

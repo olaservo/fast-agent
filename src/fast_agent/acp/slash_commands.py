@@ -57,11 +57,14 @@ from fast_agent.commands.command_catalog import command_action_names
 from fast_agent.commands.context import CommandContext, StaticAgentProvider
 from fast_agent.commands.handlers import display as display_handlers
 from fast_agent.commands.handlers import model as model_handlers
+from fast_agent.commands.handlers import plugins as plugins_handlers
+from fast_agent.commands.handlers import tasks as tasks_handlers
 from fast_agent.commands.protocols import ACPCommandAllowlistProvider
 from fast_agent.commands.renderers.command_markdown import render_command_outcome_markdown
 from fast_agent.commands.renderers.history_markdown import render_history_overview_markdown
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.config import get_settings
+from fast_agent.core.agent_app import AgentApp
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.history.history_exporter import HistoryExporter
@@ -300,107 +303,126 @@ class SlashCommandHandler:
         self,
         packs_action_hint: str,
     ) -> dict[str, _BuiltinSlashCommandSpec]:
+        # Handlers resolve module functions at call time so they stay patchable.
+        def run(module: object, function: str) -> _BuiltinSlashHandler:
+            return lambda arguments: getattr(module, function)(self, arguments)
+
         specs = (
             _BuiltinSlashCommandSpec(
-                name="status",
-                description="Show fast-agent diagnostics",
-                handler=self._handle_status,
-                input_hint="[system|auth|authreset]",
+                "status",
+                "Show fast-agent diagnostics",
+                run(status_slash_handlers, "handle_status"),
+                "[system|auth|authreset]",
             ),
             _BuiltinSlashCommandSpec(
-                name="tools",
-                description="List available tools, inspect a schema, or attach PTC function definitions",
-                handler=self._handle_tools,
-                input_hint="[select <function>...|ptc|--all|<tool-name>]",
+                "tools",
+                "List available tools, inspect a schema, or attach PTC function definitions",
+                run(tools_slash_handlers, "handle_tools"),
+                "[select <function>...|ptc|--all|<tool-name>]",
             ),
             _BuiltinSlashCommandSpec(
-                name="environment",
-                description="List configured execution environments",
-                handler=self._handle_environment,
+                "environment",
+                "List configured execution environments",
+                self._handle_environment,
             ),
             _BuiltinSlashCommandSpec(
-                name="commands",
-                description="Discover slash commands and usage",
-                handler=self._handle_commands,
-                input_hint="[<command>] [--json]",
+                "commands",
+                "Discover slash commands and usage",
+                run(commands_slash_handlers, "handle_commands"),
+                "[<command>] [--json]",
             ),
             _BuiltinSlashCommandSpec(
-                name="skills",
-                description="List, browse, search, or manage local skills",
-                handler=self._handle_skills,
-                input_hint=(
+                "skills",
+                "List, browse, search, or manage local skills",
+                run(skills_slash_handlers, "handle_skills"),
+                (
                     "[list|available|search <query>|add <name|number>|"
                     "remove <name|number>|update <name|number|all> [--force] [--yes]|"
                     "registry [number|url|path]|help]"
                 ),
             ),
             _BuiltinSlashCommandSpec(
-                name="packs",
-                description="List or manage card packs (add/remove/update/publish/registry)",
-                handler=self._handle_packs,
-                input_hint=(
+                "packs",
+                "List or manage card packs (add/remove/update/publish/registry)",
+                run(cards_manager_slash_handlers, "handle_packs"),
+                (
                     f"[{packs_action_hint}] "
                     "[name|number|all|url] "
                     "[--force|--yes|--no-push|--message|--temp-dir|--keep-temp]"
                 ),
             ),
             _BuiltinSlashCommandSpec(
-                name="plugins",
-                description="List or manage command plugins",
-                handler=self._handle_plugins,
-                input_hint=(
+                "plugins",
+                "List or manage command plugins",
+                run(plugins_slash_handlers, "handle_plugins"),
+                (
                     "[list|available|add <name|number>|remove <name|number>|"
                     "update <name|number|all> [--force] [--yes]|"
                     "registry [number|url|path]|help]"
                 ),
             ),
             _BuiltinSlashCommandSpec(
-                name="model",
-                description="Inspect, switch, or update model settings",
-                handler=self._handle_model,
-                input_hint=self._model_command_hint,
+                "model",
+                "Inspect, switch, or update model settings",
+                run(model_slash_handlers, "handle_model"),
+                self._model_command_hint,
             ),
             _BuiltinSlashCommandSpec(
-                name="history",
-                description="Show or manage conversation history",
-                handler=self._handle_history,
-                input_hint="[show|detail <turn>|review [turn]|save|load] [args]",
+                "history",
+                "Show or manage conversation history",
+                run(history_slash_handlers, "handle_history"),
+                "[show|detail <turn>|review [turn]|save|load] [args]",
             ),
             _BuiltinSlashCommandSpec(
-                name="clear",
-                description="Clear history (`last` for prev. turn)",
-                handler=self._handle_clear,
-                input_hint="[last]",
+                "clear",
+                "Clear history (`last` for prev. turn)",
+                run(clear_slash_handlers, "handle_clear"),
+                "[last]",
             ),
             _BuiltinSlashCommandSpec(
-                name="session",
-                description="List or manage sessions",
-                handler=self._handle_session,
-                input_hint="[list|new|resume|title|fork|delete|pin|unpin|export] [args]",
+                "session",
+                "List or manage sessions",
+                run(session_slash_handlers, "handle_session"),
+                "[list|new|resume|title|fork|delete|pin|unpin|export] [args]",
             ),
             _BuiltinSlashCommandSpec(
-                name="card",
-                description="Load or show an AgentCard",
-                handler=self._handle_card,
-                input_hint="[show [agent]|load <filename|url> [--as-tool]]",
+                "rename",
+                "Set the current session title",
+                run(session_slash_handlers, "handle_session_title"),
+                "<text>",
             ),
             _BuiltinSlashCommandSpec(
-                name="agent",
-                description="Show, select, or connect runtime agents",
-                handler=self._handle_agent,
-                input_hint="[status|list|use <name>|tool add <name>|tool remove <name>]",
+                "card",
+                "Load or show an AgentCard",
+                run(cards_slash_handlers, "handle_card"),
+                "[show [agent]|load <filename|url> [--as-tool]]",
             ),
             _BuiltinSlashCommandSpec(
-                name="subagents",
-                description="List subagent runs or control the built-in tool",
-                handler=self._handle_subagents,
-                input_hint="[list|status|on|off|toggle|help]",
+                "agent",
+                "Show, select, or connect runtime agents",
+                run(cards_slash_handlers, "handle_agent"),
+                "[status|list|use <name>|tool add <name>|tool remove <name>]",
             ),
             _BuiltinSlashCommandSpec(
-                name="mcp",
-                description="Manage runtime MCP servers and MCP data-layer sessions",
-                handler=self._handle_mcp,
-                input_hint=(
+                "subagents",
+                "List subagent runs or control the built-in tool",
+                run(subagents_slash_handlers, "handle_subagents"),
+                "[list|status|on|off|toggle|help]",
+            ),
+            _BuiltinSlashCommandSpec(
+                "tasks",
+                "Inspect, wait on, answer input for, or cancel MCP background tasks",
+                self._handle_tasks,
+                (
+                    "list | status <handle> | wait <handle> [seconds] | "
+                    "input <handle> | cancel <handle> | wake <handle> [on|off] | clear"
+                ),
+            ),
+            _BuiltinSlashCommandSpec(
+                "mcp",
+                "Manage runtime MCP servers and MCP data-layer sessions",
+                run(mcp_slash_handlers, "handle_mcp"),
+                (
                     "list | status | attach <server> | "
                     "connect <target> [--name <server>] [--auth <token>] "
                     "[--timeout <seconds>] [--oauth|--no-oauth] "
@@ -409,18 +431,18 @@ class SlashCommandHandler:
                 ),
             ),
             _BuiltinSlashCommandSpec(
-                name="connect",
-                description="Attach a configured MCP server or connect an ad-hoc target",
-                handler=self._handle_connect,
-                input_hint=(
+                "connect",
+                "Attach a configured MCP server or connect an ad-hoc target",
+                run(mcp_slash_handlers, "handle_connect"),
+                (
                     "<name|target> [--name <server>] [--auth <token>] [--timeout <seconds>] "
                     "[--oauth|--no-oauth] [--reconnect|--no-reconnect]"
                 ),
             ),
             _BuiltinSlashCommandSpec(
-                name="reload",
-                description="Reload AgentCards",
-                handler=self._handle_reload,
+                "reload",
+                "Reload AgentCards",
+                lambda _arguments: cards_slash_handlers.handle_reload(self),
                 available=lambda: self._reload_callback is not None,
             ),
         )
@@ -614,7 +636,9 @@ class SlashCommandHandler:
         return _ACPAgentCardManager(self)
 
     def _agent_provider(self) -> "AgentProvider":
-        return cast("AgentProvider", self.instance.app)
+        if isinstance(self.instance.app, (AgentApp, StaticAgentProvider)):
+            return self.instance.app
+        return StaticAgentProvider(dict(self.instance.agents))
 
     def _resolve_acp_session_metadata(
         self,
@@ -658,7 +682,7 @@ class SlashCommandHandler:
                 settings=settings,
             )
         return CommandContext(
-            agent_provider=StaticAgentProvider(dict(self.instance.agents)),
+            agent_provider=self._agent_provider(),
             current_agent_name=self.current_agent_name,
             io=ACPCommandIO(),
             settings=settings,
@@ -713,20 +737,18 @@ class SlashCommandHandler:
         manager = agent_context.session_manager if agent_context else None
         if manager is None:
             raise RuntimeError("ACP slash command session update has no active session manager.")
-        session = manager.current_session
-        if session is None or session.info.name != self.session_id:
-            session = manager.get_session(self.session_id)
-        if session is None:
+        target = manager.get_owned_session(self.session_id) or manager.read_session(self.session_id)
+        if target is None:
             return
 
-        title = extract_session_title(session.info.metadata)
+        title = extract_session_title(target)
         if title is None:
             return
 
         try:
             await self._acp_context.send_session_info_update(
                 title=title,
-                updated_at=session.info.last_activity.isoformat(),
+                updated_at=target.snapshot.last_activity.isoformat(),
             )
         except Exception as exc:
             self._logger.debug(
@@ -827,7 +849,10 @@ class SlashCommandHandler:
 
         session_manager = command_context.resolve_session_manager()
         parent_session = (
-            session_manager.get_session(self.session_id)
+            (
+                session_manager.get_owned_session(self.session_id)
+                or session_manager.read_session(self.session_id)
+            )
             if session_manager is not None and self.session_id
             else None
         )
@@ -874,6 +899,19 @@ class SlashCommandHandler:
                         ),
                         list_configured_detached_mcp_servers_callback=(
                             self._list_configured_detached_mcp_servers_callback
+                        ),
+                        get_plugin_tools_state_callback=lambda plugin_name: (
+                            plugins_handlers.get_plugin_tools_state(
+                                command_context,
+                                plugin_name=plugin_name,
+                            )
+                        ),
+                        set_plugin_tools_enabled_callback=(
+                            lambda plugin_name, enabled: plugins_handlers.set_plugin_tools_enabled(
+                                command_context,
+                                plugin_name=plugin_name,
+                                enabled=enabled,
+                            )
                         ),
                     ),
                     is_acp=True,
@@ -925,21 +963,6 @@ class SlashCommandHandler:
             await self._acp_context.send_available_commands_update()
         return self._format_outcome_as_markdown(outcome, f"/{command_name}")
 
-    async def _handle_history(self, arguments: str | None = None) -> str:
-        return await history_slash_handlers.handle_history(self, arguments)
-
-    async def _handle_model(self, arguments: str | None = None) -> str:
-        return await model_slash_handlers.handle_model(self, arguments)
-
-    async def _handle_session(self, arguments: str | None = None) -> str:
-        return await session_slash_handlers.handle_session(self, arguments)
-
-    async def _handle_status(self, arguments: str | None = None) -> str:
-        return await status_slash_handlers.handle_status(self, arguments)
-
-    async def _handle_tools(self, arguments: str | None = None) -> str:
-        return await tools_slash_handlers.handle_tools(self, arguments)
-
     async def _handle_environment(self, arguments: str | None = None) -> str:
         del arguments
         outcome = await display_handlers.handle_environment(
@@ -948,42 +971,13 @@ class SlashCommandHandler:
         )
         return self._format_outcome_as_markdown(outcome, "/environment")
 
-    async def _handle_commands(self, arguments: str | None = None) -> str:
-        return await commands_slash_handlers.handle_commands(self, arguments)
-
-    async def _handle_skills(self, arguments: str | None = None) -> str:
-        return await skills_slash_handlers.handle_skills(self, arguments)
-
-    async def _handle_packs(self, arguments: str | None = None) -> str:
-        return await cards_manager_slash_handlers.handle_packs(self, arguments)
-
-    async def _handle_plugins(self, arguments: str | None = None) -> str:
-        return await plugins_slash_handlers.handle_plugins(self, arguments)
-
-    async def _refresh_agent_skills(self, agent: AgentProtocol) -> None:
-        await skills_slash_handlers.refresh_agent_skills(agent)
-
     def _build_tool_call_id(self) -> str:
         return skills_slash_handlers.build_tool_call_id()
 
-    async def _handle_card(self, arguments: str | None = None) -> str:
-        return await cards_slash_handlers.handle_card(self, arguments)
-
-    async def _handle_agent(self, arguments: str | None = None) -> str:
-        return await cards_slash_handlers.handle_agent(self, arguments)
-
-    async def _handle_subagents(self, arguments: str | None = None) -> str:
-        return await subagents_slash_handlers.handle_subagents(self, arguments)
-
-    async def _handle_mcp(self, arguments: str | None = None) -> str:
-        return await mcp_slash_handlers.handle_mcp(self, arguments)
-
-    async def _handle_connect(self, arguments: str | None = None) -> str:
-        return await mcp_slash_handlers.handle_connect(self, arguments)
-
-    async def _handle_reload(self, arguments: str | None = None) -> str:
-        del arguments
-        return await cards_slash_handlers.handle_reload(self)
-
-    async def _handle_clear(self, arguments: str | None = None) -> str:
-        return await clear_slash_handlers.handle_clear(self, arguments)
+    async def _handle_tasks(self, arguments: str | None = None) -> str:
+        outcome = await tasks_handlers.handle_tasks(
+            self._build_command_context(),
+            agent_name=self.current_agent_name,
+            argument=arguments,
+        )
+        return self._format_outcome_as_markdown(outcome, "/tasks")

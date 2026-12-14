@@ -18,6 +18,9 @@ class GenericLLM(OpenAILLM):
         extra_body_sampling_keys=_EXTRA_BODY_SAMPLING_KEYS,
     )
 
+    def _uses_extended_stream_timeouts(self) -> bool:
+        return True
+
     def _provider_base_url(self) -> str | None:
         if self.context.config and self.context.config.generic:
             return self.context.config.generic.base_url

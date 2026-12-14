@@ -452,6 +452,12 @@ async def _server_lifecycle_task(server_conn: ServerConnection) -> None:
             if not server_conn._shutdown_event.is_set():
                 await _run_server_lifecycle(server_conn)
         finally:
+            # Shutdown can skip startup entirely or cancel __aenter__ without
+            # passing through an exception handler. Release startup waiters too.
+            if not server_conn.is_initialized():
+                server_conn._error_occurred = True
+                server_conn._error_message = "Shutdown requested before initialization"
+                server_conn._initialized_event.set()
             server_conn._lifecycle_cancel_scope = None
             server_conn._lifecycle_complete_event.set()
 
@@ -740,10 +746,6 @@ def _handle_shutdown_cleanup_error(
         f"{server_conn.server_name}: Exception during {cleanup_scope} cleanup "
         f"(expected during shutdown): {exc}"
     )
-    if not server_conn._initialized_event.is_set():
-        server_conn._error_occurred = True
-        server_conn._error_message = "Shutdown requested before initialization"
-        server_conn._initialized_event.set()
     return True
 
 
@@ -896,6 +898,24 @@ async def _wait_for_initialized_with_startup_budget(
     await server_conn.wait_for_initialized()
 
 
+def bind_owner_loop(
+    owner_loop: asyncio.AbstractEventLoop | None, operation: str
+) -> asyncio.AbstractEventLoop:
+    """Return the loop owning active MCP connections, binding the running loop if unset."""
+    if owner_loop is None:
+        return asyncio.get_running_loop()
+    assert_owner_loop(owner_loop, operation)
+    return owner_loop
+
+
+def assert_owner_loop(owner_loop: asyncio.AbstractEventLoop | None, operation: str) -> None:
+    if owner_loop is not None and asyncio.get_running_loop() is not owner_loop:
+        raise RuntimeError(
+            f"{operation} called on a different event loop "
+            "than the one that owns its active MCP connections."
+        )
+
+
 class MCPConnectionManager(ContextDependent):
     """
     Manages the lifecycle of multiple MCP server connections.
@@ -909,6 +929,7 @@ class MCPConnectionManager(ContextDependent):
         self._lock = Lock()
         self._task_group: asyncio.TaskGroup | None = None
         self._task_group_active = False
+        self._owner_loop: asyncio.AbstractEventLoop | None = None
         self._mcp_sse_filter_added = False
         self._mcp_streamable_http_filter_added = False
         self._mcp_oauth_cancel_filter_added = False
@@ -916,7 +937,14 @@ class MCPConnectionManager(ContextDependent):
         self._server_oauth_mode: dict[str, OAuthMode] = {}
         self._server_oauth_active: dict[str, bool] = {}
 
+    def _bind_or_assert_owner_loop(self, operation: str) -> None:
+        self._owner_loop = bind_owner_loop(self._owner_loop, f"MCPConnectionManager.{operation}")
+
+    def _assert_owner_loop(self, operation: str) -> None:
+        assert_owner_loop(self._owner_loop, f"MCPConnectionManager.{operation}")
+
     async def __aenter__(self):
+        self._bind_or_assert_owner_loop("__aenter__")
         self._task_group = asyncio.TaskGroup()
         await self._task_group.__aenter__()
         self._task_group_active = True
@@ -924,16 +952,18 @@ class MCPConnectionManager(ContextDependent):
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         """Ensure clean shutdown of all connections before exiting."""
+        self._assert_owner_loop("__aexit__")
         try:
             await self.disconnect_all()
         finally:
-            if self._task_group_active:
-                assert self._task_group is not None
-                try:
+            try:
+                if self._task_group_active:
+                    assert self._task_group is not None
                     await self._task_group.__aexit__(exc_type, exc_val, exc_tb)
-                finally:
-                    self._task_group_active = False
-                    self._task_group = None
+            finally:
+                self._task_group_active = False
+                self._task_group = None
+                self._owner_loop = None
 
     def _suppress_mcp_sse_errors(self) -> None:
         """Suppress MCP library's 'Error in sse_reader' messages."""
@@ -1047,6 +1077,7 @@ class MCPConnectionManager(ContextDependent):
         Connect to a server and return a RunningServer instance that will persist
         until explicitly disconnected.
         """
+        self._assert_owner_loop("launch_server")
         if startup_timeout_seconds is not None and startup_timeout_seconds <= 0:
             raise ValueError("startup_timeout_seconds must be > 0 when provided")
 
@@ -1113,6 +1144,7 @@ class MCPConnectionManager(ContextDependent):
         return server_conn
 
     async def _ensure_task_group(self, server_name: str) -> None:
+        self._bind_or_assert_owner_loop("_ensure_task_group")
         if self._task_group_active:
             return
         self._task_group = asyncio.TaskGroup()
@@ -1302,6 +1334,7 @@ class MCPConnectionManager(ContextDependent):
         """
         Get a running server instance, launching it if needed.
         """
+        self._assert_owner_loop("get_server")
         if running_server := await self._healthy_running_server(server_name, server_config):
             return running_server
 
@@ -1450,6 +1483,7 @@ class MCPConnectionManager(ContextDependent):
         """
         Disconnect a specific server if it's running under this connection manager.
         """
+        self._assert_owner_loop("disconnect_server")
         logger.info(f"{server_name}: Detaching MCP client runtime...")
 
         async with self._lock:
@@ -1569,6 +1603,7 @@ class MCPConnectionManager(ContextDependent):
 
     async def disconnect_all(self) -> bool:
         """Disconnect all servers that are running under this connection manager."""
+        self._assert_owner_loop("disconnect_all")
         async with self._lock:
             if not self.running_servers:
                 return False

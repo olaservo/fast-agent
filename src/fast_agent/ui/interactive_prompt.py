@@ -51,7 +51,9 @@ from fast_agent.core.exceptions import PromptExitError
 from fast_agent.core.queued_input import queued_input_source
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.integrations.herdr_lifecycle import herdr_blocked
-from fast_agent.interfaces import AgentProtocol, TurnCancellationStateCapable
+from fast_agent.interfaces import AgentProtocol, BackgroundWakeCapable, TurnCancellationStateCapable
+from fast_agent.mcp.tasks_manager import use_interactive_task_detach
+from fast_agent.mcp.types import McpAgentProtocol
 from fast_agent.tools.execution_environment import ShellExecutionResult
 from fast_agent.types import PromptMessageExtended
 from fast_agent.types.llm_stop_reason import LlmStopReason
@@ -140,17 +142,6 @@ class PendingCommandExecution:
 class _ShellRuntimeProvider(Protocol):
     @property
     def shell_runtime(self) -> object | None: ...
-
-
-@runtime_checkable
-class _EventWakeAgent(Protocol):
-    def take_event_prompt_messages(self) -> list[PromptMessageExtended]: ...
-
-    async def wait_for_event_wake(self) -> None: ...
-
-    def record_event_wake_turn(self) -> None: ...
-
-    def reset_event_wake_budget(self) -> None: ...
 
 
 @runtime_checkable
@@ -243,6 +234,20 @@ def _hash_send_status_text(prefix: str, target_agent: str, suffix: str, *, style
 
 def _warning_text(message: str) -> Text:
     return Text(message, style="yellow")
+
+
+def format_session_exit_message(
+    *,
+    session_manager: "SessionManager | None" = None,
+    lead: str = "",
+) -> Text:
+    session = session_manager.current_session if session_manager is not None else None
+    prefix = f"{lead}exiting fast-agent session." if lead else "Exiting fast-agent session."
+    if session is None or not session.has_persisted_content():
+        return Text(prefix, style="red")
+    message = Text(f"{prefix}\nResume with:\n", style="red")
+    message.append(f"fast-agent --resume {session.session_id}", style="bold red")
+    return message
 
 
 def _turn_end_line_text(line: str) -> Text:
@@ -543,19 +548,13 @@ class InteractivePrompt:
         runtime_state: PromptLoopRuntimeState,
         lead: str,
     ) -> None:
-        current_session = (
-            runtime_state.session_manager.current_session
-            if runtime_state.session_manager is not None
-            else None
+        rich_print(
+            format_session_exit_message(
+                session_manager=runtime_state.session_manager,
+                lead=lead,
+            ),
+            soft_wrap=True,
         )
-        if current_session is None:
-            rich_print(Text(f"{lead}exiting fast-agent session.", style="red"))
-            return
-
-        session_id = current_session.info.name
-        message = Text(f"{lead}exiting fast-agent session.\nResume with: ", style="red")
-        message.append(f"fast-agent --resume {session_id}", style="bold red")
-        rich_print(message)
 
     def _handle_ctrl_c_interrupt(
         self,
@@ -839,7 +838,7 @@ class InteractivePrompt:
                 no_home_mode=no_home_mode,
                 pre_populate_buffer=buffer_prefill,
                 session_manager=session_manager,
-                wait_for_wake=wake_agent.wait_for_event_wake if wake_agent else None,
+                wait_for_wake=wake_agent.background_wake.wait_for_wake if wake_agent else None,
             )
         except KeyboardInterrupt:
             self._handle_ctrl_c_interrupt(
@@ -1369,12 +1368,18 @@ class InteractivePrompt:
                         agent_histories[agent_name].append_string(message)
                     return messages
 
+                target_agent: AgentProtocol | None = None
+                with suppress(Exception):
+                    target_agent = prompt_provider._agent(agent_name)
+                detach_agg = (
+                    target_agent.aggregator if isinstance(target_agent, McpAgentProtocol) else None
+                )
                 input_source = (
-                    queued_input_source(prompt_provider._agent(agent_name), take_messages)
-                    if input_reader is not None
+                    queued_input_source(target_agent, take_messages)
+                    if input_reader is not None and target_agent is not None
                     else nullcontext()
                 )
-                with input_source:
+                with input_source, use_interactive_task_detach(detach_agg):
                     result = await send_func(prompt_payload, agent_name)
             stop_reason = self._last_assistant_stop_reason(
                 prompt_provider=prompt_provider, agent_name=agent_name
@@ -1453,12 +1458,14 @@ class InteractivePrompt:
         )
 
     @staticmethod
-    def _event_wake_agent(prompt_provider: "AgentApp", agent_name: str) -> _EventWakeAgent | None:
+    def _event_wake_agent(
+        prompt_provider: "AgentApp", agent_name: str
+    ) -> BackgroundWakeCapable | None:
         try:
             agent = prompt_provider._agent(agent_name)
         except Exception:
             return None
-        return agent if isinstance(agent, _EventWakeAgent) else None
+        return agent if isinstance(agent, BackgroundWakeCapable) else None
 
     async def _send_event_wake_turn(
         self,
@@ -1468,14 +1475,14 @@ class InteractivePrompt:
         agent_name: str,
         runtime_state: PromptLoopRuntimeState,
     ) -> PromptLoopResult | None:
-        """Start a turn whose input is the MCP events that ended the prompt."""
+        """Start a turn whose input is the MCP events/tasks that ended the prompt."""
         wake_agent = self._event_wake_agent(prompt_provider, agent_name)
         if wake_agent is None:
             return None
-        messages = wake_agent.take_event_prompt_messages()
+        messages = wake_agent.background_wake.take_wake_messages()
         if not messages:
             return None
-        wake_agent.record_event_wake_turn()
+        wake_agent.background_wake.record_wake_turn()
         prompt_payload = (
             messages[0]
             if len(messages) == 1
@@ -1647,7 +1654,7 @@ class InteractivePrompt:
                 continue
             wake_agent = self._event_wake_agent(prompt_provider, agent_state.current_agent)
             if wake_agent is not None and not is_hc_message(user_input):
-                wake_agent.reset_event_wake_budget()
+                wake_agent.background_wake.reset_wake_budget()
             send_result = await self._send_regular_message(
                 send_func=send_func,
                 prompt_payload=prompt_payload,

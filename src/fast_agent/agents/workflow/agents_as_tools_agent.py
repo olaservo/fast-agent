@@ -189,13 +189,14 @@ References
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal, assert_never
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Literal, assert_never
 
 from mcp import ListToolsResult, Tool
 from mcp_types import CallToolResult
@@ -203,6 +204,7 @@ from mcp_types import CallToolResult
 from fast_agent.acp.tool_call_context import acp_tool_call_context
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.agents.tool_call_planning import PlannedToolCall
+from fast_agent.agents.tool_loop_progress import notify_tool_start
 from fast_agent.agents.tool_runner import ToolRunnerHooks
 from fast_agent.agents.workflow.request_params import child_request_params
 from fast_agent.constants import (
@@ -241,13 +243,15 @@ from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.utils.async_utils import gather_with_cancel
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping
+    from collections.abc import Callable, Generator, Mapping
 
     from fast_agent.agents.agent_types import AgentConfig
     from fast_agent.agents.llm_agent import LlmAgent
     from fast_agent.agents.tool_runner import ToolRunner
     from fast_agent.llm.request_params import ToolResultMode
+    from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.session.session_manager import Session, SessionManager
+    from fast_agent.session.snapshot import SessionSnapshot
 
 logger = get_logger(__name__)
 
@@ -547,10 +551,7 @@ class AgentsAsToolsAgent(McpAgent):
 
         return child_request_params(request_params)
 
-    async def list_tools(self) -> ListToolsResult:
-        """List MCP tools plus child agents exposed as tools."""
-
-        base = await super().list_tools()
+    def _with_child_agent_tools(self, base: ListToolsResult) -> ListToolsResult:
         tools = list(base.tools)
         existing_names = {tool.name for tool in tools}
 
@@ -573,6 +574,26 @@ class AgentsAsToolsAgent(McpAgent):
             existing_names.add(tool_name)
 
         return ListToolsResult(tools=tools)
+
+    async def list_tools_with_prepared_tags(
+        self,
+    ) -> tuple[ListToolsResult, Mapping[str, PreparedToolTagContext]]:
+        """List MCP tools plus child agents exposed as tools, with prepared-tag sidecar."""
+
+        if getattr(McpAgent.list_tools, "__qualname__", None) == "McpAgent.list_tools":
+            base, prepared_tags = await super().list_tools_with_prepared_tags()
+        else:
+            base = await super().list_tools()
+            prepared_tags = MappingProxyType({})
+        return self._with_child_agent_tools(base), prepared_tags
+
+    async def _list_cached_tools(self) -> ListToolsResult:
+        return self._with_child_agent_tools(await super()._list_cached_tools())
+
+    async def list_tools(self) -> ListToolsResult:
+        """List MCP tools plus child agents exposed as tools."""
+        result, _ = await self.list_tools_with_prepared_tags()
+        return result
 
     @contextmanager
     def _child_display_suppressed(self, child: LlmAgent) -> Generator[None]:
@@ -706,27 +727,15 @@ class AgentsAsToolsAgent(McpAgent):
     ) -> None:
         if not tool_handler or not tool_call_id:
             return
-        try:
-            if tool_result.is_error:
-                error_text = get_text(error_blocks[0]) if error_blocks else None
-                with acp_tool_call_context():
-                    await tool_handler.on_tool_complete(
-                        tool_call_id,
-                        False,
-                        None,
-                        error_text,
-                    )
-                return
-
+        with suppress(Exception):
+            error = get_text(error_blocks[0]) if tool_result.is_error and error_blocks else None
             with acp_tool_call_context():
                 await tool_handler.on_tool_complete(
                     tool_call_id,
-                    True,
-                    tool_result.content,
-                    None,
+                    not tool_result.is_error,
+                    None if tool_result.is_error else tool_result.content,
+                    error,
                 )
-        except Exception:
-            pass
 
     @staticmethod
     async def _fail_child_tool_call(
@@ -737,56 +746,8 @@ class AgentsAsToolsAgent(McpAgent):
     ) -> None:
         if not tool_handler or not tool_call_id:
             return
-        try:
-            with acp_tool_call_context():
-                await tool_handler.on_tool_complete(tool_call_id, False, None, error)
-        except Exception:
-            pass
-
-    @staticmethod
-    async def _start_child_tool_call(
-        *,
-        tool_handler: Any,
-        child: LlmAgent,
-        args: dict[str, Any],
-        tool_use_id: str | None,
-    ) -> str | None:
-        if not tool_handler:
-            return None
-        try:
-            with acp_tool_call_context():
-                return await tool_handler.on_tool_start(
-                    child.name,
-                    "agent",
-                    args,
-                    tool_use_id,
-                )
-        except Exception:
-            return None
-
-    @staticmethod
-    async def _emit_child_tool_progress(
-        *,
-        tool_handler: Any,
-        tool_call_id: str | None,
-        progress_step: int,
-    ) -> int:
-        if not tool_handler or not tool_call_id:
-            return progress_step
-        next_step = progress_step + 1
-        try:
-            # Title already includes the agent instance name; keep progress updates minimal.
-            # The progress counter itself is shown as `[N]` in ACP tool titles.
-            with acp_tool_call_context():
-                await tool_handler.on_tool_progress(
-                    tool_call_id,
-                    float(next_step),
-                    None,
-                    None,
-                )
-        except Exception:
-            pass
-        return next_step
+        with suppress(Exception), acp_tool_call_context():
+            await tool_handler.on_tool_complete(tool_call_id, False, None, error)
 
     async def _install_child_progress_hooks(
         self,
@@ -917,20 +878,20 @@ class AgentsAsToolsAgent(McpAgent):
 
         tool_handler = self.tool_handler_for(request_params)
         progress_step = 0
-        tool_call_id = await self._start_child_tool_call(
-            tool_handler=tool_handler,
-            child=child,
-            args=args,
-            tool_use_id=tool_use_id,
-        )
+        tool_call_id = None
+        if tool_handler:
+            with suppress(Exception), acp_tool_call_context():
+                tool_call_id = await notify_tool_start(
+                    tool_handler, child.name, "agent", args, tool_use_id
+                )
 
         async def emit_progress() -> None:
             nonlocal progress_step
-            progress_step = await self._emit_child_tool_progress(
-                tool_handler=tool_handler,
-                tool_call_id=tool_call_id,
-                progress_step=progress_step,
-            )
+            if tool_handler and tool_call_id:
+                next_step = progress_step + 1
+                with suppress(Exception), acp_tool_call_context():
+                    await tool_handler.on_tool_progress(tool_call_id, float(next_step), None, None)
+                progress_step = next_step
 
         hook_install = await self._install_child_progress_hooks(
             child=child,
@@ -1107,7 +1068,8 @@ class AgentsAsToolsAgent(McpAgent):
             return CallToolResult(content=[text_content(f"Spawn failed: {exc}")], is_error=True)
 
         fork_index = self._load_history_into_clone(child, clone, instance_name)
-        progress_started = self._start_child_clone_progress(
+        self._show_child_clone_progress(
+            starting=True,
             instance_name=instance_name,
             correlation_id=correlation_id,
             tool_name=tool_name,
@@ -1144,7 +1106,6 @@ class AgentsAsToolsAgent(McpAgent):
                 clone=clone,
                 instance_name=instance_name,
                 fork_index=fork_index,
-                progress_started=progress_started,
                 correlation_id=correlation_id,
                 tool_name=tool_name,
             )
@@ -1170,7 +1131,7 @@ class AgentsAsToolsAgent(McpAgent):
                 session,
                 TrajectoryRecord(
                     trajectory_id=new_trajectory_id(),
-                    session_id=session.info.name,
+                    session_id=session.session_id,
                     parent_agent_name=self.name,
                     agent_name=instance_name,
                     template_agent_name=child.name,
@@ -1242,8 +1203,12 @@ class AgentsAsToolsAgent(McpAgent):
         )
         if current_context is not None and current_context.config is not None:
             app_name = getattr(current_context.config, "name", None)
-            if app_name:
-                identity.session.info.metadata.setdefault("application", app_name)
+            if app_name and "application" not in identity.session.snapshot.metadata.extras:
+
+                def _set_application(snap: SessionSnapshot) -> None:
+                    snap.metadata.extras.setdefault("application", app_name)
+
+                identity.session.patch_snapshot(_set_application)
         return identity.session
 
     def _load_history_into_clone(
@@ -1264,33 +1229,9 @@ class AgentsAsToolsAgent(McpAgent):
             return 0
 
     @staticmethod
-    def _start_child_clone_progress(
+    def _show_child_clone_progress(
         *,
-        instance_name: str,
-        correlation_id: str,
-        tool_name: str,
-    ) -> bool:
-        from fast_agent.event_progress import ProgressAction, ProgressEvent
-        from fast_agent.ui.progress_display import (
-            progress_display as outer_progress_display,
-        )
-
-        outer_progress_display.update(
-            ProgressEvent(
-                action=ProgressAction.SENDING,
-                target=instance_name,
-                details="",
-                agent_name=instance_name,
-                correlation_id=correlation_id,
-                instance_name=instance_name,
-                tool_name=tool_name,
-            )
-        )
-        return True
-
-    @staticmethod
-    def _finish_child_clone_progress(
-        *,
+        starting: bool,
         instance_name: str,
         correlation_id: str,
         tool_name: str,
@@ -1302,9 +1243,9 @@ class AgentsAsToolsAgent(McpAgent):
 
         outer_progress_display.update(
             ProgressEvent(
-                action=ProgressAction.READY,
+                action=ProgressAction.SENDING if starting else ProgressAction.READY,
                 target=instance_name,
-                details=None,
+                details="" if starting else None,
                 agent_name=instance_name,
                 correlation_id=correlation_id,
                 instance_name=instance_name,
@@ -1319,7 +1260,6 @@ class AgentsAsToolsAgent(McpAgent):
         clone: LlmAgent,
         instance_name: str,
         fork_index: int,
-        progress_started: bool,
         correlation_id: str,
         tool_name: str,
     ) -> None:
@@ -1353,8 +1293,9 @@ class AgentsAsToolsAgent(McpAgent):
                     "error": str(merge_hist_exc),
                 },
             )
-        if progress_started and instance_name:
-            self._finish_child_clone_progress(
+        if instance_name:
+            self._show_child_clone_progress(
+                starting=False,
                 instance_name=instance_name,
                 correlation_id=correlation_id,
                 tool_name=tool_name,

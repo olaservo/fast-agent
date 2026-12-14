@@ -7,8 +7,15 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Self, TypeVar
 
+from fast_agent.constants import (
+    DEFAULT_GENERIC_STREAM_START_TIMEOUT,
+    DEFAULT_GENERIC_STREAMING_TIMEOUT,
+)
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, Awaitable, Callable
+
+    from fast_agent.llm.request_params import RequestParams
 
 T = TypeVar("T")
 
@@ -90,11 +97,13 @@ class _IdleTimeoutAsyncStream(AsyncIterator[T]):
         stream: "AsyncIterable[T]",
         *,
         idle_timeout_seconds: float | None,
+        first_event_timeout_seconds: float | None = None,
         monotonic: "Callable[[], float]" = time.monotonic,
     ) -> None:
         self._stream = stream
         self._iterator = stream.__aiter__()
         self._idle_timeout_seconds = idle_timeout_seconds
+        self._first_event_timeout_seconds = first_event_timeout_seconds
         self._monotonic = monotonic
         self._events_received = 0
         self._first_event_wait_seconds: float | None = None
@@ -121,18 +130,23 @@ class _IdleTimeoutAsyncStream(AsyncIterator[T]):
     async def __anext__(self) -> T:
         wait_started = self._monotonic()
         next_event = self._iterator.__anext__()
-        if self._idle_timeout_seconds is None:
+        active_timeout = (
+            self._first_event_timeout_seconds
+            if self._events_received == 0 and self._first_event_timeout_seconds is not None
+            else self._idle_timeout_seconds
+        )
+        if active_timeout is None:
             event = await next_event
         else:
             try:
                 event = await asyncio.wait_for(
                     next_event,
-                    timeout=self._idle_timeout_seconds,
+                    timeout=active_timeout,
                 )
             except asyncio.TimeoutError as exc:
                 self._timed_out_wait_seconds = self._monotonic() - wait_started
                 raise StreamIdleTimeoutError(
-                    self._idle_timeout_seconds,
+                    active_timeout,
                     events_received=self._events_received,
                 ) from exc
 
@@ -154,6 +168,7 @@ def with_stream_idle_timeout(
     stream: "AsyncIterable[T]",
     *,
     idle_timeout_seconds: float | None,
+    first_event_timeout_seconds: float | None = None,
     monotonic: "Callable[[], float]" = time.monotonic,
 ) -> "_IdleTimeoutAsyncStream[T]":
     """Return a stream iterator that times out only between provider events."""
@@ -161,6 +176,7 @@ def with_stream_idle_timeout(
     return _IdleTimeoutAsyncStream(
         stream,
         idle_timeout_seconds=idle_timeout_seconds,
+        first_event_timeout_seconds=first_event_timeout_seconds,
         monotonic=monotonic,
     )
 
@@ -203,3 +219,28 @@ async def enter_stream_with_timeout(
             raise
     else:
         await stream_context.__aexit__(None, None, None)
+
+
+def apply_extended_stream_idle_timeout(params: "RequestParams") -> "RequestParams":
+    """Apply the 300s mid-stream idle floor when ``streaming_timeout`` is unconfigured."""
+    if (
+        "streaming_timeout" not in params.model_fields_set
+        and params.streaming_timeout is not None
+        and params.streaming_timeout < DEFAULT_GENERIC_STREAMING_TIMEOUT
+    ):
+        updated = params.model_copy(update={"streaming_timeout": DEFAULT_GENERIC_STREAMING_TIMEOUT})
+        updated.model_fields_set.discard("streaming_timeout")
+        return updated
+    return params
+
+
+def resolve_extended_stream_start_timeout(params: "RequestParams") -> float | None:
+    """Apply the 600s TTFT/stream-start floor when ``streaming_timeout`` is unconfigured."""
+    timeout = params.streaming_timeout
+    if (
+        "streaming_timeout" not in params.model_fields_set
+        and timeout is not None
+        and timeout < DEFAULT_GENERIC_STREAM_START_TIMEOUT
+    ):
+        return DEFAULT_GENERIC_STREAM_START_TIMEOUT
+    return timeout

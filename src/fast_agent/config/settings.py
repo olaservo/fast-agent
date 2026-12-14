@@ -11,6 +11,7 @@ from fast_agent.command_actions import PluginCommandActionSpec, parse_plugin_com
 from fast_agent.plugins.models import (
     PluginPostUserTurnSpec,
     PluginToolCallReviewSpec,
+    PluginToolSpec,
 )
 from fast_agent.tools.environment_config import EnvironmentSpec
 
@@ -46,12 +47,32 @@ from .shell import (
 )
 
 
+class McpSkillsRuntimeSettings(BaseModel):
+    """Configuration for runtime Skills over MCP (SEP-2640)."""
+
+    enabled: bool = True
+    """Expose runtime MCP skills (<fastagent:mcp-skills> + read_mcp_skill) from capable servers."""
+
+    allow_dynamic: bool = True
+    """Allow runtime loading of skills with `resources: "dynamic"`. Set False in strict environments."""
+
+    model_config = ConfigDict(extra="ignore")
+
+
 class SkillsSettings(BaseModel):
     """Configuration for the skills directory override."""
 
     directories: list[str] | None = None
     marketplace_url: str | None = None
     marketplace_urls: list[str] | None = None
+    mcp: McpSkillsRuntimeSettings = Field(default_factory=McpSkillsRuntimeSettings)
+
+    @field_validator("mcp", mode="before")
+    @classmethod
+    def _coerce_mcp_bool(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            return McpSkillsRuntimeSettings(enabled=value)
+        return value
 
     model_config = ConfigDict(extra="ignore")
 
@@ -81,6 +102,7 @@ class PluginsSettings(BaseModel):
     marketplace_url: str | None = None
     marketplace_urls: list[str] | None = None
     config: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    tools_enabled: dict[str, bool] = Field(default_factory=dict)
 
     model_config = ConfigDict(extra="ignore")
 
@@ -136,7 +158,7 @@ class ImageGenSettings(BaseModel):
     """Settings for the built-in image generation and editing tools."""
 
     model: str | None = None
-    """Default image generation model spec (e.g. codexresponses.gpt-image-2.6-flare, xai.grok-imagine-image-2.0, google.gemini-nano-banana-2.1)."""
+    """Default image generation model spec (e.g. codexresponses.gpt-image-2.6-flare, xai.grok-imagine-image-2.0, google.gemini-nano-banana-3)."""
 
     output_dir: str | None = None
     """Directory where auto-saved images are written (defaults to <environment_dir>/images)."""
@@ -144,8 +166,8 @@ class ImageGenSettings(BaseModel):
     complexity: Literal["low", "medium", "high"] | None = None
     """Default image complexity for OpenAI GPT-Image-2.6 models."""
 
-    resolution: Literal["1k", "2k", "4k"] | None = None
-    """Default image resolution for xAI Imagine (1k/2k) and Google Nano Banana (1k/2k/4k) models."""
+    resolution: Literal["1k", "2k", "4k", "8k"] | None = None
+    """Default image resolution for xAI Imagine (1k/2k) and Google Nano Banana (1k/2k/4k, plus 8k on gemini-nano-banana-3) models."""
 
 
 class Settings(BaseSettings):
@@ -361,6 +383,7 @@ class Settings(BaseSettings):
     _logger_path_explicit: bool = PrivateAttr(default=False)
     _plugin_post_user_turn: tuple[PluginPostUserTurnSpec, ...] = PrivateAttr(default=())
     _plugin_tool_call_review: tuple[PluginToolCallReviewSpec, ...] = PrivateAttr(default=())
+    _plugin_tools: tuple[PluginToolSpec, ...] = PrivateAttr(default=())
 
     def __init__(self, **values: Any) -> None:
         raw_mcp = values.get("mcp")

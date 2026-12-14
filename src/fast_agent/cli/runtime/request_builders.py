@@ -403,6 +403,7 @@ def _materialize_startup_mcp_servers(
     client_metadata_url: str | None,
     stdio_commands: list[str] | None,
     protocol_mode: McpProtocolMode | None,
+    definition_cache: bool | None = None,
 ) -> StartupMcpMerge:
     url_values = _expand_startup_urls(urls)
     auth_token: str | None = None
@@ -458,6 +459,8 @@ def _materialize_startup_mcp_servers(
     common_overrides: dict[str, Any] = {}
     if protocol_mode is not None:
         common_overrides["protocol_mode"] = protocol_mode
+    if definition_cache is not None:
+        common_overrides["definition_cache"] = definition_cache
 
     for source, target, target_auth, input_url in targets:
         server_name = _allocate_startup_server_name(infer_server_name(target), selected_names)
@@ -552,6 +555,8 @@ def build_agent_run_request(
     ptc_all: bool = False,
     force_model_picker: bool = False,
     ptc_search: bool = False,
+    live: bool | None = None,
+    live_mode: str | None = None,
 ) -> AgentRunRequest:
     """Build a normalized runtime request from legacy CLI kwargs."""
     if ptc is False and ptc_all:
@@ -564,6 +569,37 @@ def build_agent_run_request(
         raise typer.BadParameter(
             "Cannot combine --ptc-all with --ptc-search.", param_hint="--ptc-search"
         )
+    normalized_live_mode: Literal["fullscreen", "scrollback"] | None = None
+    if live_mode is not None:
+        candidate_mode = live_mode.strip().casefold()
+        if candidate_mode in ("workbench", "screen", "reflow"):
+            candidate_mode = "fullscreen"
+        elif candidate_mode == "stream":
+            candidate_mode = "scrollback"
+        if candidate_mode not in ("fullscreen", "scrollback"):
+            raise typer.BadParameter(
+                "Must be 'fullscreen', 'scrollback', 'workbench', 'screen', or 'stream'.",
+                param_hint="--live-mode",
+            )
+        normalized_live_mode = candidate_mode  # type: ignore[assignment]
+        if live is False:
+            raise typer.BadParameter(
+                "Cannot combine --live-mode with --no-live.",
+                param_hint="--live-mode",
+            )
+        if live is None:
+            live = True
+    if live is True:
+        if mode != "interactive" or message is not None or prompt_file is not None:
+            raise typer.BadParameter(
+                "--live requires an interactive session and cannot be combined with --message or --prompt-file.",
+                param_hint="--live",
+            )
+        if quiet:
+            raise typer.BadParameter(
+                "Cannot combine --live with --quiet.",
+                param_hint="--live",
+            )
 
     validate_no_home_conflicts(
         no_home=no_home,
@@ -681,6 +717,8 @@ def build_agent_run_request(
         ptc_search=False if ptc_all else (True if ptc_search else None),
         ptc_search_forced=bool(ptc_search),
         force_model_picker=force_model_picker,
+        live=live,
+        live_mode=normalized_live_mode,
     )
 
 
@@ -754,6 +792,8 @@ def build_command_run_request(
     ptc_all: bool = False,
     force_model_picker: bool = False,
     ptc_search: bool = False,
+    live: bool | None = None,
+    live_mode: str | None = None,
 ) -> AgentRunRequest:
     """Build a normalized request directly from command option values."""
     validate_no_home_conflicts(
@@ -829,4 +869,6 @@ def build_command_run_request(
         ptc_all=ptc_all,
         force_model_picker=force_model_picker,
         ptc_search=ptc_search,
+        live=live,
+        live_mode=live_mode,
     )

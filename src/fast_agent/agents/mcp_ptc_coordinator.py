@@ -14,21 +14,22 @@ from mcp_types import CallToolResult, TextContent, Tool
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.subagent_labels import requested_subagent_display_label
+from fast_agent.agents.tool_loop_progress import notify_tool_start
 from fast_agent.commands.model_capabilities import resolve_resolved_model
 from fast_agent.constants import (
     BUILTIN_SUBAGENT_TOOL_NAME,
     DEFAULT_PTC_OUTPUT_BYTE_LIMIT,
-    OPENAI_COMPACTION_TRIGGER,
+    EVENTS_TOOL_NAME,
 )
 from fast_agent.context import Context
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.logging.logger import Logger
-from fast_agent.history.turns import is_user_prompt
 from fast_agent.interfaces import FastAgentLLMProtocol
 from fast_agent.llm.model_database import ModelParameters
 from fast_agent.llm.resolved_model import ResolvedModelSpec
 from fast_agent.mcp.common import get_server_name, is_namespaced_name
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
+from fast_agent.mcp.tasks_manager import use_mcp_task_call_mode
 from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
 from fast_agent.mcp.tool_result_spool import store_tool_result
 from fast_agent.ptc import PTC_TOOL_NAME, ProgrammaticToolRuntime
@@ -41,7 +42,12 @@ from fast_agent.ptc.catalog import (
     PtcNameLedger,
     ToolRoute,
 )
-from fast_agent.ptc.context_blocks import recent_ptc_messages, seen_tool_signatures
+from fast_agent.ptc.context_blocks import (
+    notice_target_index,
+    recent_ptc_messages,
+    seen_tool_signatures,
+)
+from fast_agent.ptc.mentions import render_tool_definitions
 from fast_agent.ptc.search import SEARCH_FUNCTION_NAME, ToolSearchResult
 from fast_agent.ptc.store import SandboxStore
 from fast_agent.ptc.vocabulary import (
@@ -49,12 +55,12 @@ from fast_agent.ptc.vocabulary import (
     is_builtin_function_metadata,
     is_builtin_tool,
 )
-from fast_agent.tools.events_tool import EVENTS_TOOL_NAME
 from fast_agent.tools.file_read_access import SandboxFileReads
 from fast_agent.tools.filesystem_tool_definitions import (
     READ_TEXT_FILE_TOOL_NAME,
     WRITE_TEXT_FILE_TOOL_NAME,
 )
+from fast_agent.tools.tasks_tool import TASKS_TOOL_NAME
 from fast_agent.tools.tool_sources import SHELL_TOOL_SOURCE, tool_source
 from fast_agent.tools.tool_surface import ToolSurface
 from fast_agent.types import PromptMessageExtended, RequestParams
@@ -290,6 +296,8 @@ class McpPtcCoordinator:
         return self.decision.canonical
 
     def on_llm_attached(self, llm: FastAgentLLMProtocol) -> PtcDecision:
+        if self._runtime is not None:
+            self._runtime.reset_description_baseline()
         self._decision = self.decide(llm)
         self._sync_canonical(llm, self._decision)
         return self._decision
@@ -375,11 +383,16 @@ class McpPtcCoordinator:
         *,
         reconcile_tools: Callable[[], Awaitable[object]],
     ) -> frozenset[str]:
-        """Apply the saved assignments and return unresolved Python names."""
+        """Apply the saved assignments and return unresolved Python names.
+
+        The description baseline stays unset on resume so the next request captures a fresh
+        full description of all currently connected tools.
+        """
         self._names.restore(bindings)
         runtime = self.runtime()
         if runtime is None or runtime.vocabulary != 1:
             return frozenset()
+        runtime.reset_description_baseline()
         # Reconcile what is already connected. Normal discovery can resolve more later.
         await reconcile_tools()
         return runtime.catalog.retired
@@ -583,10 +596,13 @@ class McpPtcCoordinator:
         card_tool_names: Collection[str],
         agent_tool_names: Collection[str],
         server_display_name: Callable[[str], str],
+        plugin_tool_sources: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
-        """Source groups by listed name: MCP servers' display names, card and agent tools."""
+        """Source groups by listed name: MCP servers' display names, card, agent, and plugin tools."""
         local = {name: CARD_SOURCE for name in card_tool_names}
         local.update({name: AGENTS_SOURCE for name in agent_tool_names})
+        if plugin_tool_sources:
+            local.update(plugin_tool_sources)
         sources = dict(local)
         for name, route in routes.items():
             if route.destination is not None:
@@ -628,6 +644,8 @@ class McpPtcCoordinator:
         card_tool_names: Collection[str],
         agent_tool_names: Collection[str],
         events_sources: Collection[str],
+        skills_sources: Collection[str] = (),
+        plugin_tool_sources: Mapping[str, str] | None = None,
         model_params: ModelParameters | None,
         shell_runtime_enabled: bool,
         filesystem_tools: Collection[str],
@@ -656,9 +674,11 @@ class McpPtcCoordinator:
                 card_tool_names=card_tool_names,
                 agent_tool_names=agent_tool_names,
                 server_display_name=aggregator.server_display_name,
+                plugin_tool_sources=plugin_tool_sources,
             ),
             unavailable_sources=self.unavailable_sources(mcp_tools, aggregator=aggregator),
             events_sources=events_sources,
+            skills_sources=skills_sources,
             routes=routes,
             file_read=shell_runtime_enabled or READ_TEXT_FILE_TOOL_NAME in filesystem_tools,
             file_write=shell_runtime_enabled or WRITE_TEXT_FILE_TOOL_NAME in filesystem_tools,
@@ -671,6 +691,11 @@ class McpPtcCoordinator:
             result_byte_limit=self.output_byte_limit(),
         )
 
+    def mark_description_sent(self) -> None:
+        """Record that the owned runtime's ``exec_sandbox`` description was sent to the model."""
+        if self._runtime is not None:
+            self._runtime.mark_description_sent()
+
     def tool_surface(
         self,
         model_tools: Sequence[Tool],
@@ -681,7 +706,12 @@ class McpPtcCoordinator:
         runtime = self.runtime()
         if runtime is None:
             return ToolSurface.direct(model_tools)
-        seen = seen_tool_signatures(history) if runtime.catalog.search_active else frozenset()
+        catalog = runtime.catalog
+        seen = (
+            seen_tool_signatures(history)
+            if (catalog.search_active or bool(catalog.late))
+            else frozenset()
+        )
         return runtime.surface(model_tools, seen_signatures=seen)
 
     def with_tool_sources_notice(
@@ -691,12 +721,11 @@ class McpPtcCoordinator:
         request_params: RequestParams | None,
         *,
         history: Sequence[PromptMessageExtended],
+        allow_tool_results: bool = False,
     ) -> list[PromptMessageExtended]:
-        """Append the searchable source roster to a user prompt when it changed."""
-        if not messages:
-            return messages
-        last = messages[-1]
-        if not is_user_prompt(last) or OPENAI_COMPACTION_TRIGGER in (last.channels or {}):
+        """Append the searchable source roster and any newly available late function stubs."""
+        target_index = notice_target_index(messages, allow_tool_results=allow_tool_results)
+        if target_index is None:
             return messages
         use_history = (
             request_params.use_history
@@ -704,20 +733,42 @@ class McpPtcCoordinator:
             else self._config.use_history
         )
         context = [*history, *messages] if use_history else messages
-        announced = _last_tool_sources_fingerprint(context)
+        notices: list[TextContent] = []
         catalog = runtime.catalog
+
+        announced = _last_tool_sources_fingerprint(context)
         if catalog.search_active:
             fingerprint, text = catalog.roster.fingerprint, catalog.roster.render()
-        elif announced in {None, _INACTIVE_TOOL_SOURCES}:
+            if announced != fingerprint:
+                notices.append(
+                    TextContent(
+                        type="text", text=text, meta={TOOL_SOURCES_FINGERPRINT_META: fingerprint}
+                    )
+                )
+        elif announced not in {None, _INACTIVE_TOOL_SOURCES}:
+            notices.append(
+                TextContent(
+                    type="text",
+                    text=_TOOL_SOURCES_RETRACTION,
+                    meta={TOOL_SOURCES_FINGERPRINT_META: _INACTIVE_TOOL_SOURCES},
+                )
+            )
+
+        if catalog.late:
+            seen = seen_tool_signatures(context)
+            unseen = [
+                function for function in catalog.late_functions if function.signature() not in seen
+            ]
+            if unseen:
+                notices.append(
+                    render_tool_definitions(unseen, tool_name=runtime.tool_name, late=True)
+                )
+
+        if not notices:
             return messages
-        else:
-            fingerprint, text = _INACTIVE_TOOL_SOURCES, _TOOL_SOURCES_RETRACTION
-        if announced == fingerprint:
-            return messages
-        notice = TextContent(
-            type="text", text=text, meta={TOOL_SOURCES_FINGERPRINT_META: fingerprint}
-        )
-        return [*messages[:-1], last.model_copy(update={"content": [*last.content, notice]})]
+        target = messages[target_index]
+        updated = target.model_copy(update={"content": [*target.content, *notices]})
+        return [*messages[:target_index], updated, *messages[target_index + 1 :]]
 
     def _is_builtin_subagent_tool(self, tool_name: str) -> bool:
         tool = self._execution_tools.get(tool_name)
@@ -766,12 +817,13 @@ class McpPtcCoordinator:
             if self._tool_handler_lookup is not None
             else None
         )
-        acp_call_id: str | None = None
-        if tool_handler is not None:
-            with suppress(Exception):
-                acp_call_id = await tool_handler.on_tool_start(
-                    runtime.tool_name, "local", arguments, tool_use_id
-                )
+        acp_call_id = (
+            await notify_tool_start(
+                tool_handler, runtime.tool_name, "local", arguments, tool_use_id
+            )
+            if tool_handler is not None
+            else None
+        )
 
         # Use the same snapshot for dispatch and display, even if the tool roster refreshes.
         catalog = runtime.catalog
@@ -783,11 +835,17 @@ class McpPtcCoordinator:
         ) -> CallToolResult:
             route = catalog.routes.get(nested_name)
             tool = catalog.tools.get(nested_name)
-            with acp_tool_call_context(parent_tool_call_id=acp_call_id):
+            with (
+                acp_tool_call_context(parent_tool_call_id=acp_call_id),
+                use_mcp_task_call_mode("wait_until_terminal"),
+            ):
                 if (
                     transcript is not None
                     and route is not None
-                    and (route.origin != "builtin" or route.name == EVENTS_TOOL_NAME)
+                    and (
+                        route.origin != "builtin"
+                        or route.name in (EVENTS_TOOL_NAME, TASKS_TOOL_NAME)
+                    )
                     and tool is not None
                     and (tool.meta or {}).get("variant") not in ("code", "shell", "shell_process")
                 ):
@@ -840,7 +898,7 @@ class McpPtcCoordinator:
                         and is_shell_command_tool_name(nested_name)
                         and nested_arguments.get("background") is not True
                         and nested_arguments.get("run_in_background") is not True
-                        and transcript.start_shell(call_id)
+                        and transcript.start_shell(call_id, nested_arguments)
                     ):
                         shell_transcript = transcript
                     else:

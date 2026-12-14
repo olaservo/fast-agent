@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from fast_agent.llm.router_profiles import RouterProfileRegistry, RouterProfileRule
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from fast_agent.llm.reasoning_effort import ReasoningEffortSetting, ReasoningEffortSpec
 
 
@@ -187,6 +189,38 @@ class ChatTemplateReasoningToggle:
 
 
 @dataclass(frozen=True, slots=True)
+class ChatTemplateReasoningEffort:
+    default_effort: str
+    allowed_efforts: frozenset[str]
+    disabled_effort: str = "off"
+    chat_template_kwargs: Mapping[str, object] | None = None
+
+    def apply(
+        self,
+        arguments: dict[str, Any],
+        *,
+        setting: ReasoningEffortSetting | None,
+        spec: ReasoningEffortSpec | None,
+    ) -> None:
+        effective = _effective_setting(setting, spec)
+        effort = self.default_effort
+        if effective is not None:
+            if effective.kind == "toggle":
+                if effective.value is False:
+                    effort = self.disabled_effort
+            elif effective.kind == "effort" and isinstance(effective.value, str):
+                if effective.value in self.allowed_efforts:
+                    effort = effective.value
+        extra_body = _extra_body(arguments)
+        if self.chat_template_kwargs:
+            for key, value in self.chat_template_kwargs.items():
+                _set_chat_template_kwarg(extra_body, key, value)
+        _set_chat_template_kwarg(extra_body, "reasoning_effort", effort)
+        arguments.pop("reasoning_effort", None)
+        _commit_extra_body(arguments, extra_body)
+
+
+@dataclass(frozen=True, slots=True)
 class GenericDisableReasoningToggle:
     def apply(
         self,
@@ -233,9 +267,12 @@ _GEMMA_4 = "google/gemma-4-31b-it"
 _MUSE_GLIMMER = "meta-models/muse-glimmer-30b"
 _QWEN_38 = "qwen/qwen3.8-27b"
 _QWEN_38_2_4T = "qwen/qwen3.8-2.4t-a95b"
+_QWEN_4_35B = "qwen/qwen4-35b-a3b"
+_QWEN_4_35B_FP8 = "qwen/qwen4-35b-a3b-fp8"
 _INKLING_2_MINI = "thinkingmachines/inkling-2-mini"
 _INKLING_2_SMALL = "thinkingmachines/inkling-2-small"
 _BEAM_1 = "reflection/beam-1.0-501b-a23b"
+_AMAZON_ERGO = "amazon-fmr/ergo"
 _MUSE_GLIMMER_PROMPT_CONTEXT_WINDOW = 131_072 - 32_768
 
 # The HF router now forwards these routes through OpenRouter (2026-11-15).
@@ -320,6 +357,17 @@ _QWEN_38_REASONING = TopLevelReasoningEffort(
     allowed_efforts=frozenset({"low", "medium", "xhigh"}),
     toggle_disable=False,
     chat_template_toggle_field="enable_thinking",
+)
+_QWEN_4_CUSTOM_REASONING = ChatTemplateReasoningEffort(
+    default_effort="high",
+    allowed_efforts=frozenset({"low", "high", "xhigh"}),
+    chat_template_kwargs={"preserve_thinking": True},
+)
+_QWEN_4_ROUTED_REASONING = TopLevelReasoningEffort(
+    default_effort="high",
+    allowed_efforts=frozenset({"low", "high", "xhigh"}),
+    toggle_disable=True,
+    cleanup_extra_body=_ROUTED_CLEANUP,
 )
 _HY4_REASONING = TopLevelReasoningEffort(
     default_effort="high",
@@ -553,6 +601,29 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
             )
             for model in (_QWEN_38, _QWEN_38_2_4T)
         ),
+        *(
+            RouterProfileRule(
+                model=model,
+                backends=frozenset({HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND}),
+                profile=HuggingFaceRouteProfile(
+                    reasoning=_QWEN_4_CUSTOM_REASONING,
+                    preserve_raw_reasoning=True,
+                    omit_default_max_tokens=True,
+                ),
+            )
+            for model in (_QWEN_4_35B, _QWEN_4_35B_FP8)
+        ),
+        *(
+            RouterProfileRule(
+                model=model,
+                profile=HuggingFaceRouteProfile(
+                    reasoning=_QWEN_4_ROUTED_REASONING,
+                    preserve_raw_reasoning=True,
+                    omit_default_max_tokens=True,
+                ),
+            )
+            for model in (_QWEN_4_35B, _QWEN_4_35B_FP8)
+        ),
         RouterProfileRule(
             model=_GEMMA_4,
             profile=HuggingFaceRouteProfile(
@@ -574,7 +645,68 @@ HUGGINGFACE_ROUTE_PROFILES = RouterProfileRegistry(
                 ("tencent/hy4-flash", frozenset({"tencent", "deepinfra", "fireworks-ai", None})),
             )
         ),
+        RouterProfileRule(
+            model=_AMAZON_ERGO,
+            backends=frozenset({"amazon-bedrock", None}),
+            profile=HuggingFaceRouteProfile(
+                preserve_raw_reasoning=True,
+                omit_default_max_tokens=True,
+                max_output_tokens=131_072,
+            ),
+        ),
     )
 )
 
 GENERIC_REASONING_TOGGLE = GenericDisableReasoningToggle()
+
+
+def resolve_custom_endpoint_profile(
+    model_name: str | None,
+    *,
+    profile_name: str | None = None,
+) -> HuggingFaceRouteProfile | None:
+    """Resolve a direct/custom-endpoint route profile for a catalog or profiled model."""
+    from fast_agent.llm.model_database import ModelDatabase
+    from fast_agent.llm.resolved_model import (
+        _looks_like_gguf_model_ref,
+        _looks_like_local_model_path,
+    )
+    from fast_agent.llm.router_profiles import RouterRoute
+
+    if profile_name:
+        normalized_profile = ModelDatabase.normalize_model_name(profile_name)
+        if normalized_profile:
+            return HUGGINGFACE_ROUTE_PROFILES.resolve(
+                RouterRoute(
+                    model=normalized_profile,
+                    backend=HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND,
+                )
+            )
+
+    if not model_name:
+        return None
+
+    normalized_model = ModelDatabase.normalize_model_name(model_name)
+    if normalized_model:
+        resolved = HUGGINGFACE_ROUTE_PROFILES.resolve(
+            RouterRoute(
+                model=normalized_model,
+                backend=HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND,
+            )
+        )
+        if resolved is not None:
+            return resolved
+
+    if _looks_like_local_model_path(model_name) or _looks_like_gguf_model_ref(model_name):
+        from fast_agent.llm.llamacpp_discovery import match_llamacpp_model_database_entry
+
+        matched = match_llamacpp_model_database_entry(model_name.replace("\\", "/"))
+        if matched is not None:
+            return HUGGINGFACE_ROUTE_PROFILES.resolve(
+                RouterRoute(
+                    model=matched[0],
+                    backend=HUGGINGFACE_CUSTOM_ENDPOINT_BACKEND,
+                )
+            )
+
+    return None

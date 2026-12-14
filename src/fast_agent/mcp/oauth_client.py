@@ -8,14 +8,16 @@ passed to SSE/HTTP transports as the `auth` parameter.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import socket
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import parse_qs, urlparse, urlunparse
@@ -55,6 +57,11 @@ from rich.text import Text
 
 from fast_agent.core.keyring_utils import maybe_print_keyring_access_notice
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.mcp.oauth_callback_parse import _extract_oauth_callback_params
+from fast_agent.mcp.oauth_prompt import (
+    OAuthCallbackPromptRequest,
+    resolve_live_oauth_callback_prompt,
+)
 from fast_agent.ui import console
 from fast_agent.utils.async_utils import run_in_thread
 from fast_agent.utils.env import env_flag
@@ -69,6 +76,26 @@ if TYPE_CHECKING:
     from fast_agent.config import MCPServerSettings
 
 logger = get_logger(__name__)
+
+_interactive_oauth_allowed: ContextVar[bool] = ContextVar(
+    "fast_agent_interactive_oauth_allowed", default=True
+)
+
+
+def is_interactive_oauth_allowed() -> bool:
+    """Return whether interactive browser/paste OAuth prompts are allowed in this context."""
+    return _interactive_oauth_allowed.get()
+
+
+@contextmanager
+def suppress_interactive_oauth() -> Generator[None]:
+    """Suppress interactive OAuth redirects while still attaching/refreshing stored tokens."""
+    token = _interactive_oauth_allowed.set(False)
+    try:
+        yield
+    finally:
+        _interactive_oauth_allowed.reset(token)
+
 
 DEFAULT_CLIENT_METADATA_URL = "https://fast-agent.ai/oauth/client-v3.json"
 _OAUTH_TRACE_ENV = "FAST_AGENT_TRACE_MCP_OAUTH"
@@ -114,6 +141,7 @@ class _OAuthCallbackContext:
     selected_redirect_port: int
     redirect_path: str
     allow_paste_fallback: bool
+    authorization_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -848,7 +876,9 @@ class _ProtectedResourceDiscoveryOAuthClientProvider(_BaseOAuthClientProvider):
             response = yield request
             _trace_oauth_http("protected MCP response", request, response)
 
-            if response.status_code == 401:
+            if not _interactive_oauth_allowed.get():
+                followup_flow = None
+            elif response.status_code == 401:
                 followup_flow = self._unauthorized_auth_flow(request, response)
             elif self._requires_scope_step_up(response):
                 followup_flow = self._scope_step_up_auth_flow(request, response)
@@ -1094,43 +1124,92 @@ async def _capture_local_oauth_callback(
         server.stop()
 
 
-def _extract_oauth_callback_params(callback_url: str) -> AuthorizationCodeResult:
-    params = parse_qs(urlparse(callback_url).query)
-    code = params.get("code", [None])[0]
-    if not code:
-        raise RuntimeError("Callback URL missing authorization code")
-    return AuthorizationCodeResult(
-        code=code,
-        state=params.get("state", [None])[0],
-        iss=params.get("iss", [None])[0],
-    )
+async def _await_with_abort(
+    awaitable: Awaitable[str | None],
+    abort_event: threading.Event | None,
+    *,
+    poll_seconds: float = 0.2,
+) -> str | None:
+    """Await ``awaitable`` while polling ``abort_event`` in a sibling watcher task."""
+    if abort_event is None:
+        return await awaitable
+    if abort_event.is_set():
+        task_to_close = asyncio.ensure_future(awaitable)
+        task_to_close.cancel()
+        with suppress(asyncio.CancelledError):
+            await task_to_close
+        raise OAuthFlowCancelledError("OAuth authorization cancelled")
+
+    prompt_task: asyncio.Task[str | None] = asyncio.ensure_future(awaitable)
+
+    async def _watch_abort() -> None:
+        while not prompt_task.done():
+            if abort_event.is_set():
+                prompt_task.cancel()
+                return
+            await asyncio.sleep(poll_seconds)
+
+    watcher = asyncio.create_task(_watch_abort())
+    try:
+        return await prompt_task
+    except asyncio.CancelledError:
+        if abort_event.is_set():
+            raise OAuthFlowCancelledError("OAuth authorization cancelled") from None
+        raise
+    finally:
+        if not watcher.done():
+            watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher
 
 
 async def _capture_pasted_oauth_callback(
     context: _OAuthCallbackContext,
+    *,
+    reason: str = "",
 ) -> AuthorizationCodeResult:
+    live_prompt = resolve_live_oauth_callback_prompt()
+    wait_context = (
+        replace(context, emit_console_output=False) if live_prompt is not None else context
+    )
     await _emit_oauth_wait_start(
-        context,
+        wait_context,
         "Waiting for pasted OAuth callback URL (startup timer paused)…",
     )
 
     if context.abort_event is not None and context.abort_event.is_set():
+        await _emit_oauth_wait_end(wait_context)
         raise OAuthFlowCancelledError("OAuth authorization cancelled")
 
     try:
-        if context.emit_console_output:
-            _safe_stderr_write("Paste the full callback URL after authorization:")
         from fast_agent.integrations.herdr_lifecycle import herdr_blocked
-        from fast_agent.ui.prompt.turn_input import suspend_turn_input
 
-        with herdr_blocked(kind="auth"), suspend_turn_input():
-            callback_url = (
-                await run_in_thread(
-                    _read_callback_url_with_abort,
-                    "Callback URL:",
-                    context.abort_event,
-                )
-            ).strip()
+        if live_prompt is not None:
+            req = OAuthCallbackPromptRequest(
+                server_name=context.server_name,
+                authorization_url=context.authorization_url,
+                redirect_uri=f"http://localhost:{context.selected_redirect_port}{context.redirect_path}",
+                abort_event=context.abort_event,
+                reason=reason or "Local callback server unavailable",
+            )
+            with herdr_blocked(kind="auth"):
+                pasted = await _await_with_abort(live_prompt(req), context.abort_event)
+            if pasted is None:
+                raise OAuthFlowCancelledError("OAuth authorization cancelled")
+            callback_url = pasted.strip()
+        else:
+            if context.emit_console_output:
+                _safe_stderr_write("Paste the full callback URL after authorization:")
+            from fast_agent.ui.prompt.turn_input import suspend_turn_input
+
+            with herdr_blocked(kind="auth"), suspend_turn_input():
+                callback_url = (
+                    await run_in_thread(
+                        _read_callback_url_with_abort,
+                        "Callback URL:",
+                        context.abort_event,
+                    )
+                ).strip()
     except OAuthFlowCancelledError:
         await _emit_oauth_error(context, "OAuth authorization cancelled.")
         raise
@@ -1139,7 +1218,7 @@ async def _capture_pasted_oauth_callback(
         await _emit_oauth_error(context, message)
         raise RuntimeError(message) from exc
     finally:
-        await _emit_oauth_wait_end(context)
+        await _emit_oauth_wait_end(wait_context)
 
     try:
         result = _extract_oauth_callback_params(callback_url)
@@ -1170,12 +1249,13 @@ async def _handle_oauth_callback(
             await _emit_oauth_error(context, message)
             raise OAuthFlowError(message) from exc
 
+        reason = f"local callback server unavailable: {exc}"
         logger.info(f"OAuth local callback server unavailable, fallback to paste flow: {exc}")
         await _emit_oauth_error(
             context,
             f"OAuth local callback server unavailable, using paste URL fallback: {exc}",
         )
-        return await _capture_pasted_oauth_callback(context)
+        return await _capture_pasted_oauth_callback(context, reason=reason)
 
 
 class KeyringTokenStorage(TokenStorage):
@@ -1540,7 +1620,10 @@ def build_oauth_provider(
         )
 
     # Local callback server handler
+    last_authorization_url: list[str | None] = [None]
+
     async def _redirect_handler(authorization_url: str) -> None:
+        last_authorization_url[0] = authorization_url
         await _emit_oauth_event(
             event_handler,
             OAuthEvent(
@@ -1568,6 +1651,7 @@ def build_oauth_provider(
                 selected_redirect_port=selected_redirect_port,
                 redirect_path=settings.redirect_path,
                 allow_paste_fallback=allow_paste_fallback,
+                authorization_url=last_authorization_url[0],
             )
         )
 

@@ -3,12 +3,12 @@ from __future__ import annotations
 import asyncio
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, nullcontext
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Literal,
     Protocol,
     cast,
-    runtime_checkable,
 )
 
 from mcp_types import CallToolResult, ContentBlock, ListToolsResult, TextContent
@@ -24,15 +24,25 @@ from fast_agent.constants import (
     FAST_AGENT_USAGE,
 )
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.core.queued_input import take_queued_messages
-from fast_agent.interfaces import MessageHistoryAgentProtocol, TurnCancellationStateCapable
+from fast_agent.core.queued_input import report_background_wake_delivery, take_queued_messages
+from fast_agent.integrations.hc_children import is_hc_message
+from fast_agent.interfaces import (
+    BackgroundWakeCapable,
+    MessageHistoryAgentProtocol,
+    TurnCancellationStateCapable,
+)
 from fast_agent.llm.request_params import tool_result_mode_is_passthrough
+from fast_agent.mcp.definition_tags import (
+    PreparedToolTagContext,
+    reset_active_prepared_tool_tags,
+    set_active_prepared_tool_tags,
+)
 from fast_agent.mcp.helpers.content_helpers import text_content
 from fast_agent.types import PromptMessageExtended, RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
     from mcp import Tool
 
@@ -41,13 +51,6 @@ if TYPE_CHECKING:
 
 class _AgentConfig(Protocol):
     use_history: bool
-
-
-@runtime_checkable
-class _EventMessageSource(Protocol):
-    async def start_configured_events(self) -> None: ...
-
-    def take_event_prompt_messages(self) -> list[PromptMessageExtended]: ...
 
 
 class _ToolLoopAgent(MessageHistoryAgentProtocol, Protocol):
@@ -166,6 +169,7 @@ class ToolRunner:
         tools: list[Tool] | None = None,
         refresh_tools: bool = False,
         hooks: ToolRunnerHooks | None = None,
+        prepared_tool_tags: Mapping[str, PreparedToolTagContext] | None = None,
     ) -> None:
         """``refresh_tools`` lists the agent's tools again before each follow-up LLM call;
         it is implied when ``tools`` is None. Tools a caller supplies are otherwise kept."""
@@ -174,6 +178,13 @@ class ToolRunner:
         self._turn_messages: list[PromptMessageExtended] = list(messages)
         self._request_params = request_params
         self._tools = tools
+        # Immutable sidecar of prepared definition tags for the advertised tool list.
+        # Empty MappingProxyType means "model turn with no tag claims" (never invent live tags).
+        self._prepared_tool_tags: Mapping[str, PreparedToolTagContext] = (
+            MappingProxyType(dict(prepared_tool_tags))
+            if prepared_tool_tags is not None
+            else MappingProxyType({})
+        )
         # A slash command or tool may connect or disconnect tool sources mid-turn.
         self._refresh_tools = refresh_tools or tools is None
         self._hooks = hooks or ToolRunnerHooks()
@@ -223,14 +234,19 @@ class ToolRunner:
         await self._ensure_tools_ready()
         # Only consume input on a continuation, after all tool results have been
         # staged. Never insert user messages between tool calls and their results.
-        if self._iteration > 0:
-            for text in take_queued_messages(self._agent):
-                self._append_input_message(text)
-        # MCP events are drained and appended on every step.
-        if isinstance(self._agent, _EventMessageSource):
-            await self._agent.start_configured_events()
-            for event_message in self._agent.take_event_prompt_messages():
-                self._append_input_message(event_message)
+        queued_messages = take_queued_messages(self._agent) if self._iteration > 0 else []
+        for text in queued_messages:
+            self._append_input_message(text)
+
+        # Draining into an existing turn doesn't spend a wake turn.
+        if isinstance(self._agent, BackgroundWakeCapable):
+            wake = self._agent.background_wake
+            if any(not is_hc_message(text) for text in queued_messages):
+                wake.reset_wake_budget()
+            await wake.start_configured()
+            for wake_message in wake.take_wake_messages():
+                self._append_input_message(wake_message)
+                report_background_wake_delivery(self._agent, wake_message)
 
         await self._run_before_llm_hook()
         assistant_message = await self._call_llm()
@@ -705,9 +721,13 @@ class ToolRunner:
                     self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_BEFORE_TOOL_CALL)
             hook_phase = "run_tools"
             async with self._cache_kept_warm(self._pending_tool_request):
-                tool_message = await self._agent.run_tools(
-                    self._pending_tool_request, request_params=self._request_params
-                )
+                tag_token = set_active_prepared_tool_tags(self._prepared_tool_tags)
+                try:
+                    tool_message = await self._agent.run_tools(
+                        self._pending_tool_request, request_params=self._request_params
+                    )
+                finally:
+                    reset_active_prepared_tool_tags(tag_token)
         except Exception as exc:
             tool_calls = self._pending_tool_request.tool_calls or {}
             tool_call_ids = list(tool_calls.keys())
@@ -976,7 +996,15 @@ class ToolRunner:
 
     async def _ensure_tools_ready(self) -> None:
         if self._tools is None or (self._refresh_tools and self._iteration > 0):
-            self._tools = (await self._agent.list_tools()).tools
+            from fast_agent.agents.tool_agent import ToolAgent
+
+            if isinstance(self._agent, ToolAgent):
+                list_result, prepared_tags = await self._agent.list_tools_with_prepared_tags()
+                self._tools = list_result.tools
+                self._prepared_tool_tags = prepared_tags
+            else:
+                self._tools = (await self._agent.list_tools()).tools
+                self._prepared_tool_tags = MappingProxyType({})
 
     async def _ensure_tool_response_staged(self) -> None:
         if self._pending_tool_request is None:

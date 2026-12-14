@@ -49,6 +49,7 @@ from fast_agent.ui.command_payloads import (
     HistoryRewindCommand,
     HistoryViewCommand,
     HistoryWebClearCommand,
+    ImageGenCommand,
     ListPromptsCommand,
     ListSessionsCommand,
     ListToolsCommand,
@@ -85,6 +86,7 @@ from fast_agent.ui.command_payloads import (
     SkillsCommand,
     SubagentsCommand,
     SwitchAgentCommand,
+    TasksCommand,
     TitleSessionCommand,
     UnknownCommand,
     UnpinSessionCommand,
@@ -671,6 +673,30 @@ def _parse_a2a_command(remainder: str) -> CommandPayload:
     return A2ACommand(action=action, argument=argument, error=f"Unknown /a2a action: {action}")
 
 
+_IMAGE_GEN_USAGE = "Usage: /image-gen [status|off|auto|<model>]"
+
+
+def _parse_image_gen_command(remainder: str) -> CommandPayload:
+    stripped = remainder.strip()
+    if not stripped:
+        return ImageGenCommand(action="sheet")
+    tokens = stripped.split()
+    head = tokens[0].lower()
+    if head in {"help", "-h", "--help", "?"} and len(tokens) == 1:
+        return ImageGenCommand(action="help")
+    if head == "status":
+        if len(tokens) > 1:
+            return ImageGenCommand(action="status", error=_IMAGE_GEN_USAGE)
+        return ImageGenCommand(action="status")
+    if head == "off":
+        if len(tokens) > 1:
+            return ImageGenCommand(action="off", error=_IMAGE_GEN_USAGE)
+        return ImageGenCommand(action="off")
+    if len(tokens) > 1:
+        return ImageGenCommand(action="set", spec=stripped, error=_IMAGE_GEN_USAGE)
+    return ImageGenCommand(action="set", spec=stripped)
+
+
 def _parse_action_argument_command(
     command_name: str,
     remainder: str,
@@ -728,8 +754,32 @@ def _parse_resume_alias(remainder: str) -> ResumeSessionCommand:
     return ResumeSessionCommand(session_id=_parse_single_alias_value(remainder))
 
 
+def _parse_rename_alias(remainder: str) -> TitleSessionCommand:
+    return TitleSessionCommand(title=_parse_single_alias_value(remainder) or "")
+
+
 def _parse_fast_alias(remainder: str) -> ModelFastCommand:
     return ModelFastCommand(value=_parse_single_alias_value(remainder))
+
+
+# Scheduled for removal in 0.11.0 — see docs/update-exceptions.md ("Scheduled removals").
+_DEPRECATED_HISTORY_ALIAS_REPLACEMENTS: dict[str, str] = {
+    "save": "/history save",
+    "save_history": "/history save",
+    "load": "/history load",
+    "load_history": "/history load",
+}
+
+
+def deprecated_history_alias_notice(command: str) -> str | None:
+    """Return a one-line deprecation notice for legacy ``/save``/``/load`` aliases."""
+    normalized = command.strip().lstrip("/").lower()
+    replacement = _DEPRECATED_HISTORY_ALIAS_REPLACEMENTS.get(normalized)
+    if replacement is None:
+        return None
+    return (
+        f"/{normalized} is deprecated and will be removed in 0.11.0 — use {replacement} or sessions"
+    )
 
 
 _SLASH_ALIAS_PARSERS: dict[str, _SlashAliasParser] = {
@@ -738,6 +788,7 @@ _SLASH_ALIAS_PARSERS: dict[str, _SlashAliasParser] = {
     "load_history": _parse_load_history_alias,
     "load": _parse_load_history_alias,
     "resume": _parse_resume_alias,
+    "rename": _parse_rename_alias,
     "fast": _parse_fast_alias,
 }
 
@@ -758,7 +809,8 @@ def _parse_slash_alias_command(
 _COMMAND_PARSERS: dict[str, _RemainderCommandParser] = {
     "help": _parse_help_command,
     "a2a": _parse_a2a_command,
-    "tasks": lambda remainder: A2ACommand(action="tasks", argument=remainder or None),
+    "image-gen": _parse_image_gen_command,
+    "imagegen": _parse_image_gen_command,
     "compact": _parse_compact_command,
     "warm": _parse_warm_command,
     "history": _parse_history_command,
@@ -777,6 +829,7 @@ _COMMAND_PARSERS: dict[str, _RemainderCommandParser] = {
     "process": _parse_process_command,
     "processes": _parse_process_command,
     "events": lambda remainder: EventsCommand(argument=strip_to_none(remainder)),
+    "tasks": lambda remainder: TasksCommand(argument=strip_to_none(remainder)),
 }
 
 

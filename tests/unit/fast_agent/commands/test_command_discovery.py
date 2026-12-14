@@ -168,7 +168,7 @@ def test_catalog_backed_commands_drive_discovery_and_events_usage() -> None:
         "warm": ("off", "status", "ping"),
         "process": ("list", "history", "attach", "terminate"),
         "events": ("select", "list", "subscribe", "poll", "unsubscribe"),
-        "tools": ("list", "view", "select", "ptc"),
+        "tools": ("list", "view", "select", "cache", "ptc"),
         "prompt": ("list", "load"),
     }
 
@@ -244,6 +244,20 @@ def test_commands_json_index_preserves_structured_actions_for_migrated_commands(
     assert [action["name"] for action in model_by_name["tools"]["actions"]] == [
         "list",
         "view",
+        "cache",
         "ptc",
     ]
-    assert model_by_name["tools"]["usage"] == "/tools [list [--all]|view <tool-name>|ptc]"
+    assert (
+        model_by_name["tools"]["usage"]
+        == "/tools [list [--all]|view <tool-name>|cache [status|refresh|clear|mode]|ptc]"
+    )
+
+
+def test_command_discovery_includes_rename_alias() -> None:
+    index = render_commands_index_markdown()
+    detail = render_command_detail_markdown("rename")
+
+    assert "- `/rename`" in index
+    assert detail is not None
+    assert "Shortcut for /session title" in detail
+    assert "`/rename <text>`" in detail

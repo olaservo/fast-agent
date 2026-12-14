@@ -1,9 +1,10 @@
 """Simplified, robust elicitation form dialog."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Callable, ClassVar
+from typing import Any, ClassVar
 
 from mcp_types import ElicitRequestedSchema
 from prompt_toolkit import Application
@@ -12,7 +13,7 @@ from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.focus import focus_next, focus_previous
-from prompt_toolkit.layout import HSplit, Layout, ScrollablePane, VSplit, Window
+from prompt_toolkit.layout import Dimension, HSplit, Layout, ScrollablePane, VSplit, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.validation import ValidationError, Validator
 from prompt_toolkit.widgets import (
@@ -248,10 +249,10 @@ class ElicitationForm:
     def _build_buttons(self) -> tuple[VSplit, Button]:
         self.status_control = FormattedTextControl(text="")
         self.status_line = Window(self.status_control, height=1)
-        submit_btn = Button("Accept", handler=self._accept)
-        cancel_btn = Button("Cancel", handler=self._cancel)
-        decline_btn = Button("Decline", handler=self._decline)
-        cancel_all_btn = Button("Cancel All", handler=self._cancel_all)
+        submit_btn = Button("Accept", handler=self._accept, width=10)
+        decline_btn = Button("Decline", handler=self._decline, width=11)
+        cancel_btn = Button("Cancel", handler=self._cancel, width=10)
+        cancel_all_btn = Button("Cancel All", handler=self._cancel_all, width=14)
         self.buttons = [submit_btn, decline_btn, cancel_btn, cancel_all_btn]
         buttons = VSplit(
             [
@@ -266,10 +267,9 @@ class ElicitationForm:
         )
         return buttons, submit_btn
 
-    def _build_scrollable_content(self, buttons: VSplit) -> ScrollablePane:
+    def _build_scrollable_content(self) -> ScrollablePane:
         form_fields = self._build_form_fields()
-        form_fields.extend([self.status_line, buttons])
-        scrollable_form_content = HSplit(form_fields)
+        scrollable_form_content = HSplit(form_fields or [Window(height=0)])
         padded_scrollable_content = HSplit(
             [
                 VSplit(
@@ -281,8 +281,20 @@ class ElicitationForm:
                 )
             ]
         )
+        header_lines = 1 + len(self.message.split("\n"))
+
+        def pane_height() -> Dimension:
+            # Measure on each layout, not once from the launching shell's LINES.
+            size = self.app.output.get_size()
+            limit = max(4, size.rows - header_lines - 8)
+            natural = padded_scrollable_content.preferred_height(
+                width=max(1, min(64, size.columns - 4)), max_available_height=limit
+            ).preferred
+            return Dimension(min=1, preferred=max(1, min(natural, limit)), max=limit)
+
         return ScrollablePane(
             content=padded_scrollable_content,
+            height=pane_height,
             show_scrollbar=False,
             display_arrows=False,
             keep_cursor_visible=True,
@@ -295,20 +307,39 @@ class ElicitationForm:
             return "Elicitation Request"
         return dialog_title
 
-    def _build_dialog(self, sticky_headers: HSplit, scrollable_content: ScrollablePane) -> VSplit:
+    def _build_dialog(
+        self,
+        sticky_headers: HSplit,
+        scrollable_content: ScrollablePane,
+        buttons: VSplit,
+    ) -> VSplit:
+        footer = HSplit(
+            [
+                VSplit([Window(width=1), self.status_line, Window(width=1)]),
+                VSplit([Window(width=1), buttons, Window(width=1)]),
+            ]
+        )
         full_content = HSplit(
             [
                 sticky_headers,
                 Window(height=1),
                 scrollable_content,
+                footer,
             ]
         )
         dialog = Frame(
             body=full_content,
             title=self._dialog_title(),
             style="class:dialog",
+            width=Dimension(min=54, max=76),
         )
-        return VSplit([Window(width=4), dialog, Window(width=4)])
+        return VSplit(
+            [
+                Window(width=Dimension(min=1, max=4)),
+                dialog,
+                Window(width=Dimension(min=1, max=4)),
+            ]
+        )
 
     def _toolbar_text(self) -> FormattedText:
         if self._toolbar_hidden:
@@ -317,9 +348,9 @@ class ElicitationForm:
         mode_label = "TEXT MODE" if self._text_navigation_mode else "FIELD MODE"
         mode_color = "ansired" if self._text_navigation_mode else "ansigreen"
         actions_line = (
-            " Esc cancel • Tab move • Enter newline • Ctrl+T field mode"
+            " Esc cancel • Tab move • Enter newline • ^T fields"
             if self._text_navigation_mode
-            else " Enter submit • Esc cancel • Tab move • Ctrl+J newline • Ctrl+T text mode"
+            else " Enter submit • Esc cancel • Tab move • ^J newline • ^T text"
         )
         return FormattedText(
             [
@@ -428,8 +459,8 @@ class ElicitationForm:
         """Build the form layout."""
         sticky_headers = self._build_sticky_headers()
         buttons, submit_btn = self._build_buttons()
-        scrollable_content = self._build_scrollable_content(buttons)
-        constrained_dialog = self._build_dialog(sticky_headers, scrollable_content)
+        scrollable_content = self._build_scrollable_content()
+        constrained_dialog = self._build_dialog(sticky_headers, scrollable_content, buttons)
         root_layout = self._build_root_layout(constrained_dialog)
         self.app = Application(
             layout=Layout(root_layout),

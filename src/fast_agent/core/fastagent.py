@@ -260,6 +260,28 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         parser = self._constructor_arg_parser()
         known_args, _unknown = parser.parse_known_args()
         self.args = known_args
+        model_profile = getattr(self.args, "model_profile", None)
+        if model_profile is not None:
+            import typer
+
+            from fast_agent.cli.shared_options import (
+                fold_model_profile_into_spec,
+                validate_model_profile_option,
+            )
+
+            try:
+                validated_profile = validate_model_profile_option(
+                    model_profile,
+                    model=getattr(self.args, "model", None),
+                    require_target_hint="Requires --model.",
+                )
+                if validated_profile is not None and self.args.model is not None:
+                    self.args.model = fold_model_profile_into_spec(
+                        self.args.model,
+                        validated_profile,
+                    )
+            except typer.BadParameter as exc:
+                parser.error(str(exc))
         self._normalize_constructor_cli_server_flags()
         self._handle_constructor_version_flag()
 
@@ -267,6 +289,10 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
     def _constructor_arg_parser() -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(description="DirectFastAgent Application")
         parser.add_argument("--model", help="Override the default model for all agents")
+        parser.add_argument(
+            "--model-profile",
+            help="Apply a catalog capability profile to --model (sugar for ?profile=<catalog-model>)",
+        )
         parser.add_argument(
             "--agent",
             default=None,
@@ -601,15 +627,18 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         finally:
             temp_path.unlink(missing_ok=True)
 
-    def attach_agent_tools(self, parent_name: str, child_names: Sequence[str]) -> list[str]:
-        """Attach loaded agents to a parent agent via Agents-as-Tools."""
+    def _agents_as_tools_parent(self, parent_name: str) -> AgentCardData:
         parent_data = self.agents.get(parent_name)
         if not parent_data:
             raise AgentConfigError(f"Agent '{parent_name}' not found")
 
         if parent_data.get("type") not in ("basic", "custom"):
             raise AgentConfigError(f"Agent '{parent_name}' does not support agents-as-tools")
+        return parent_data
 
+    def attach_agent_tools(self, parent_name: str, child_names: Sequence[str]) -> list[str]:
+        """Attach loaded agents to a parent agent via Agents-as-Tools."""
+        parent_data = self._agents_as_tools_parent(parent_name)
         missing = [
             name for name in child_names if name and name != parent_name and name not in self.agents
         ]
@@ -637,13 +666,7 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
 
     def detach_agent_tools(self, parent_name: str, child_names: Sequence[str]) -> list[str]:
         """Detach agents-as-tools from a parent agent."""
-        parent_data = self.agents.get(parent_name)
-        if not parent_data:
-            raise AgentConfigError(f"Agent '{parent_name}' not found")
-
-        if parent_data.get("type") not in ("basic", "custom"):
-            raise AgentConfigError(f"Agent '{parent_name}' does not support agents-as-tools")
-
+        parent_data = self._agents_as_tools_parent(parent_name)
         existing = list(parent_data.get("child_agents") or [])
         removed: list[str] = []
         for name in child_names:
@@ -654,7 +677,8 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
             removed.append(name)
 
         if removed:
-            pruned = [name for name in existing if name not in set(removed)]
+            removed_names = set(removed)
+            pruned = [name for name in existing if name not in removed_names]
             if pruned:
                 parent_data["child_agents"] = pruned
             else:

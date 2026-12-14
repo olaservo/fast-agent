@@ -42,6 +42,7 @@ from fast_agent.mcp.prompt import Prompt
 from fast_agent.types import PromptMessageExtended, RequestParams
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine
     from pathlib import Path
 
     from fast_agent.llm.stream_types import StreamChunk
@@ -51,6 +52,37 @@ def _sdk_client_target(wire: str) -> str:
     if wire == "messages":
         return "fast_agent.llm.provider.copilot.messages.AsyncAnthropic"
     return "fast_agent.llm.provider.copilot.openai_client.AsyncOpenAI"
+
+
+def _install_sdk_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    wire: str,
+    respond: Callable[[httpx2.Request], httpx2.Response]
+    | Callable[[httpx2.Request], Coroutine[None, None, httpx2.Response]],
+    *,
+    target: str | None = None,
+) -> None:
+    # Keep the real SDK's validation/serialization; replace only HTTP I/O.
+    def client_factory(**kwargs: Any) -> AsyncAnthropic | AsyncOpenAI:
+        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+        return AsyncAnthropic(**kwargs) if wire == "messages" else AsyncOpenAI(**kwargs)
+
+    monkeypatch.setattr(target or _sdk_client_target(wire), client_factory)
+
+
+def _record_sse_requests(
+    monkeypatch: pytest.MonkeyPatch, wire: str, *, target: str | None = None
+) -> list[httpx2.Request]:
+    requests: list[httpx2.Request] = []
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        await request.aread()
+        requests.append(request)
+        events = anthropic_events() if wire == "messages" else responses_events()
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=events)
+
+    _install_sdk_transport(monkeypatch, wire, respond, target=target)
+    return requests
 
 
 class FakeBroker:
@@ -203,24 +235,7 @@ async def test_parent_sse_loop_fresh_binding_and_payload(
     monkeypatch: pytest.MonkeyPatch,
     image_uploads: AsyncMock,
 ) -> None:
-    requests: list[httpx2.Request] = []
-    bodies: list[dict[str, Any]] = []
-
-    async def respond(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        bodies.append(json.loads(await request.aread()))
-        return httpx2.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content=anthropic_events() if wire == "messages" else responses_events(),
-        )
-
-    # Keep SDK validation and serialization live, replacing only HTTP I/O.
-    def client_factory(**kwargs: Any) -> AsyncAnthropic | AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncAnthropic(**kwargs) if wire == "messages" else AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr(_sdk_client_target(wire), client_factory)
+    requests = _record_sse_requests(monkeypatch, wire)
     llm = (
         CopilotMessagesLLM(context=context, model=model)
         if wire == "messages"
@@ -296,7 +311,8 @@ async def test_parent_sse_loop_fresh_binding_and_payload(
     assert all(turn.provider is Provider.COPILOT for turn in llm.usage_accumulator.turns)
     assert len(broker.calls) == len(requests) == 2
     assert broker.calls[0][1] == broker.calls[1][1]
-    for index, (request, body) in enumerate(zip(requests, bodies, strict=True), 1):
+    for index, request in enumerate(requests, 1):
+        body = json.loads(request.content)
         assert request.url.host == f"copilot-{index}.example"
         assert request.url.path == ("/v1/messages" if wire == "messages" else "/responses")
         assert request.headers.get_list("authorization") == [f"Bearer broker-{index}"]
@@ -767,11 +783,7 @@ async def test_factory_tool_agent_round_trip(
             ).encode()
         return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=data)
 
-    def client_factory(**kwargs: Any) -> AsyncAnthropic | AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncAnthropic(**kwargs) if wire == "messages" else AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr(_sdk_client_target(wire), client_factory)
+    _install_sdk_transport(monkeypatch, wire, respond)
     model = "claude-fable-5.1" if wire == "messages" else "gpt-6-astra"
     agent = ToolAgent(AgentConfig("offline-copilot"), [echo_marker], context=context)
     model_spec = f"copilot.{model}?transport=sse" + ("&web_search=true" if web_search else "")
@@ -832,18 +844,7 @@ async def test_broker_headers_are_the_only_credentials_serialized(
     context: Context,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    requests: list[httpx2.Request] = []
-
-    async def respond(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        data = anthropic_events() if wire == "messages" else responses_events()
-        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=data)
-
-    def client_factory(**kwargs: Any) -> AsyncAnthropic | AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncAnthropic(**kwargs) if wire == "messages" else AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr(_sdk_client_target(wire), client_factory)
+    requests = _record_sse_requests(monkeypatch, wire)
     model = "claude-sonnet-5" if wire == "messages" else "gpt-6-astra"
     headers = {"authorization": "Bearer broker-token", "x-broker-header": "trusted"}
     endpoint = CopilotEndpoint(
@@ -890,21 +891,7 @@ async def test_broker_headers_are_the_only_credentials_serialized(
 async def test_responses_extra_body_matches_sse_and_websocket_wire_payload(
     broker: FakeBroker, context: Context, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    requests: list[httpx2.Request] = []
-    bodies: list[dict[str, Any]] = []
-
-    async def respond(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        bodies.append(json.loads(await request.aread()))
-        return httpx2.Response(
-            200, headers={"content-type": "text/event-stream"}, content=responses_events()
-        )
-
-    def client_factory(**kwargs: Any) -> AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr("fast_agent.llm.provider.copilot.openai_client.AsyncOpenAI", client_factory)
+    requests = _record_sse_requests(monkeypatch, "responses")
     llm = CopilotResponsesLLM(context=context, model="gpt-6-astra")
     effective_input = [
         {
@@ -927,7 +914,7 @@ async def test_responses_extra_body_matches_sse_and_websocket_wire_payload(
         await send_response_request(socket, llm._new_ws_request_planner().plan(ws.arguments))
         frame = json.loads(socket.send_str.call_args.args[0])
         assert frame.pop("type") == "response.create"
-        sse_body = bodies[0]
+        sse_body = json.loads(requests[0].content)
         assert sse_body.pop("stream") is True
         assert frame == sse_body
         assert frame["input"] == effective_input
@@ -943,9 +930,40 @@ async def test_responses_extra_body_matches_sse_and_websocket_wire_payload(
 
 
 @pytest.mark.asyncio
+async def test_copilot_astra_sends_audio_inline(
+    broker: FakeBroker, context: Context, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp_types import AudioContent
+
+    requests = _record_sse_requests(monkeypatch, "responses")
+    llm = CopilotResponsesLLM(context=context, model="gpt-6.3-astra", transport="sse")
+    audio = AudioContent(type="audio", mime_type="audio/wav", data="UklGRg==")
+    try:
+        await llm.generate([PromptMessageExtended(role="user", content=[audio])])
+        [request] = requests
+        assert request.url.path == "/responses"
+        assert json.loads(request.content)["input"][-1]["content"] == [
+            {"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="}
+        ]
+    finally:
+        await llm.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model",
-    ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna", "gpt-5.6-sol"],
+    [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6-astra",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6-luna",
+        "gpt-5.6-sol",
+    ],
 )
 async def test_verified_web_search_toggle_and_websocket_payload(
     model: str, broker: FakeBroker, context: Context
@@ -1086,11 +1104,7 @@ async def test_messages_cache_controls_and_streamed_usage_reach_turn_accounting(
         data = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
         return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=data)
 
-    def client_factory(**kwargs: Any) -> AsyncAnthropic:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncAnthropic(**kwargs)
-
-    monkeypatch.setattr("fast_agent.llm.provider.copilot.messages.AsyncAnthropic", client_factory)
+    _install_sdk_transport(monkeypatch, "messages", respond)
     llm = CopilotMessagesLLM(context=context, model="claude-opus-5")
     cache_control = {"type": "ephemeral", "ttl": "5m"}
     params = RequestParams(max_tokens=128, metadata={"cache_control": cache_control})
@@ -1109,21 +1123,7 @@ async def test_messages_cache_controls_and_streamed_usage_reach_turn_accounting(
 
 @pytest.fixture
 def messages_requests(monkeypatch: pytest.MonkeyPatch) -> list[httpx2.Request]:
-    requests: list[httpx2.Request] = []
-
-    async def respond(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return httpx2.Response(
-            200, headers={"content-type": "text/event-stream"}, content=anthropic_events()
-        )
-
-    # Keep the real SDK's validation/serialization; only replace network I/O.
-    def client_factory(**kwargs: Any) -> AsyncAnthropic:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncAnthropic(**kwargs)
-
-    monkeypatch.setattr("fast_agent.llm.provider.copilot.messages.AsyncAnthropic", client_factory)
-    return requests
+    return _record_sse_requests(monkeypatch, "messages")
 
 
 @pytest.fixture
@@ -1315,7 +1315,8 @@ def test_factory_opus48_high_reasoning(context: Context) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "model", ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.2-sol"]
+    "model",
+    ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"],
 )
 @pytest.mark.parametrize("copilot", [False, True], ids=["native", "copilot"])
 @pytest.mark.parametrize(
@@ -1334,20 +1335,10 @@ async def test_gpt6_structured_output_wire_contract(
 ) -> None:
     from fast_agent.llm.provider.openai.responses import ResponsesLLM
 
-    requests: list[httpx2.Request] = []
-
-    def respond(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return httpx2.Response(
-            200, headers={"content-type": "text/event-stream"}, content=responses_events()
-        )
-
-    def client_factory(**kwargs: Any) -> AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncOpenAI(**kwargs)
-
     module = "copilot.openai_client" if copilot else "openai.responses"
-    monkeypatch.setattr(f"fast_agent.llm.provider.{module}.AsyncOpenAI", client_factory)
+    requests = _record_sse_requests(
+        monkeypatch, "responses", target=f"fast_agent.llm.provider.{module}.AsyncOpenAI"
+    )
     llm = (
         CopilotResponsesLLM(context=context, model=model, transport="sse")
         if copilot
@@ -1421,20 +1412,10 @@ async def test_claude55_json_output_wire_contract(
 ) -> None:
     from fast_agent.llm.provider.anthropic.llm_anthropic import AnthropicLLM
 
-    requests: list[httpx2.Request] = []
-
-    def respond(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return httpx2.Response(
-            200, headers={"content-type": "text/event-stream"}, content=anthropic_events()
-        )
-
-    def client_factory(**kwargs: Any) -> AsyncAnthropic:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncAnthropic(**kwargs)
-
     module = "copilot.messages" if copilot else "anthropic.llm_anthropic"
-    monkeypatch.setattr(f"fast_agent.llm.provider.{module}.AsyncAnthropic", client_factory)
+    requests = _record_sse_requests(
+        monkeypatch, "messages", target=f"fast_agent.llm.provider.{module}.AsyncAnthropic"
+    )
     model = f"claude-{family}-5.5" if copilot else f"claude-{family}-5-5"
     llm = (
         CopilotMessagesLLM(context=context, model=model)
@@ -1533,11 +1514,7 @@ async def test_claude55_progress_display_stream_and_replay(
         assert _only_gateway_verified_betas(request.headers)
         return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=stream)
 
-    def client_factory(**kwargs: Any) -> AsyncAnthropic:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncAnthropic(**kwargs)
-
-    monkeypatch.setattr("fast_agent.llm.provider.copilot.messages.AsyncAnthropic", client_factory)
+    _install_sdk_transport(monkeypatch, "messages", respond)
     llm = CopilotMessagesLLM(context=context, model=model)
     if mode == "between_tools":
         llm.set_reasoning_effort(ReasoningEffortSetting(kind="toggle", value=False))
@@ -1669,11 +1646,7 @@ async def test_inline_pdf_through_parent_loop(
             content=anthropic_events() if wire == "messages" else responses_events(),
         )
 
-    def client_factory(**kwargs: Any) -> AsyncAnthropic | AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncAnthropic(**kwargs) if wire == "messages" else AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr(_sdk_client_target(wire), client_factory)
+    _install_sdk_transport(monkeypatch, wire, respond)
     llm = (
         CopilotMessagesLLM(context=context, model="claude-sonnet-5")
         if wire == "messages"
@@ -1826,9 +1799,12 @@ async def test_messages_threshold_compaction_wire_contract(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("model", "turn_scoped"), [("gpt-6.2-sol", True), ("gpt-6.1-sol", False)])
+@pytest.mark.parametrize(
+    ("model", "turn_scoped"),
+    [("gpt-6.3-astra", True), ("gpt-6.2-sol", True), ("gpt-6.1-sol", False)],
+)
 @pytest.mark.parametrize("copilot", [False, True], ids=["native", "copilot"])
-async def test_gpt62_system_prompt_leads_input_and_effort_is_appended(
+async def test_system_prompt_leads_input_and_effort_is_appended(
     model: str,
     turn_scoped: bool,
     copilot: bool,
@@ -1868,6 +1844,11 @@ async def test_gpt62_system_prompt_leads_input_and_effort_is_appended(
             # Effort changes are appended, so the request-level setting stays put.
             assert first["reasoning"]["effort"] == second["reasoning"]["effort"] == "low"
             assert second["input"][: len(first["input"])] == first["input"]
+            assert second["prompt_cache_key"] == first["prompt_cache_key"]
+            assert second["input"][-2] == {
+                "type": "configuration_update",
+                "reasoning": {"effort": "high"},
+            }
     finally:
         await llm.close()
 
@@ -1878,6 +1859,7 @@ async def test_gpt62_system_prompt_leads_input_and_effort_is_appended(
     [
         ("messages", "claude-opus-5.5", 300),
         ("responses", "gpt-6.2-sol", 1800),
+        ("responses", "gpt-6.3-astra", 1800),
     ],
 )
 async def test_warm_cache_sends_agent_initiator_header(
@@ -1919,11 +1901,7 @@ async def test_warm_cache_sends_agent_initiator_header(
             content=responses_events(),
         )
 
-    def client_factory(**kwargs: Any) -> AsyncAnthropic | AsyncOpenAI:
-        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-        return AsyncAnthropic(**kwargs) if wire == "messages" else AsyncOpenAI(**kwargs)
-
-    monkeypatch.setattr(_sdk_client_target(wire), client_factory)
+    _install_sdk_transport(monkeypatch, wire, respond)
     llm = (
         CopilotMessagesLLM(context=context, model=model)
         if wire == "messages"

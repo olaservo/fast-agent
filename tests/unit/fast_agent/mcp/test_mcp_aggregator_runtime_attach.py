@@ -1015,3 +1015,199 @@ async def test_list_mcp_skill_registries_scans_only_attached_servers() -> None:
 
     assert registries == []
     assert aggregator.capability_probes == ["attached"]
+
+
+@pytest.mark.asyncio
+async def test_rollback_server_attachment_stops_tracked_tasks_and_clears_attachment_config() -> (
+    None
+):
+    from fast_agent.mcp.tasks_extension import ModernCreateTaskResult
+
+    cfg = MCPServerSettings(name="jobs", transport="http", url="https://jobs.example/mcp")
+    context = _build_context({"jobs": cfg})
+    aggregator = MCPAggregator(
+        server_names=["jobs"],
+        connection_persistence=False,
+        context=context,
+    )
+    aggregator._attached_server_names = ["jobs"]
+    aggregator._attachment_configs["jobs"] = cfg
+    entry = aggregator.tasks.register_created(
+        server_name="jobs",
+        tool_name="run_job",
+        created=ModernCreateTaskResult(
+            resultType="task",
+            taskId="tsk_rollback_1",
+            status="working",
+            createdAt="2026-11-29T00:00:00Z",
+            lastUpdatedAt="2026-11-29T00:00:00Z",
+            ttlMs=60_000,
+        ),
+    )
+    aggregator.tasks.start_background_watcher(entry.handle)
+    assert entry.watcher_task is not None
+
+    await aggregator._rollback_server_attachment("jobs", clear_existing=True)
+
+    assert entry.watcher_task is None
+    assert "jobs" not in aggregator._attachment_configs
+    assert "jobs" not in aggregator._attached_server_names
+
+
+@pytest.mark.asyncio
+async def test_force_reconnect_stops_tasks_only_when_server_identity_changes() -> None:
+    from fast_agent.mcp.mcp_aggregator import _AttachmentDiscovery
+    from fast_agent.mcp.tasks_extension import ModernCreateTaskResult
+
+    cfg_v1 = MCPServerSettings(name="jobs", transport="http", url="https://jobs-a.example/mcp")
+    cfg_v2 = MCPServerSettings(name="jobs", transport="http", url="https://jobs-b.example/mcp")
+    context = _build_context({"jobs": cfg_v1})
+
+    watcher_running_during_discovery: list[bool] = []
+    tracked_entry: list[Any] = []
+
+    class _DiscoveringAggregator(MCPAggregator):
+        async def _discover_server_attachment(
+            self,
+            server_name: str,
+            *,
+            cache_mode: CacheMode = "use",
+            allow_disk_hydration: bool = False,
+        ) -> _AttachmentDiscovery:
+            del cache_mode
+            if tracked_entry:
+                watcher = tracked_entry[0].watcher_task
+                watcher_running_during_discovery.append(watcher is not None and not watcher.done())
+            return _AttachmentDiscovery(
+                tools=[],
+                prompts=[],
+                skill_registry=None,
+                app_integration_config=AppServerConfig(server_name=server_name),
+                capabilities=ServerCapabilities(),
+            )
+
+    aggregator = _DiscoveringAggregator(
+        server_names=["jobs"],
+        connection_persistence=False,
+        context=context,
+    )
+    try:
+        await aggregator.attach_server(server_name="jobs")
+        entry = aggregator.tasks.register_created(
+            server_name="jobs",
+            tool_name="run_job",
+            created=ModernCreateTaskResult(
+                resultType="task",
+                taskId="tsk_reconnect_1",
+                status="working",
+                createdAt="2026-11-29T00:00:00Z",
+                lastUpdatedAt="2026-11-29T00:00:00Z",
+                ttlMs=60_000,
+                pollIntervalMs=60_000,
+            ),
+        )
+        tracked_entry.append(entry)
+        aggregator.tasks.start_background_watcher(entry.handle)
+        assert entry.watcher_task is not None and not entry.watcher_task.done()
+
+        # Forced reconnect to the identical URL leaves active task watchers running.
+        await aggregator.attach_server(
+            server_name="jobs",
+            options=MCPAttachOptions(force_reconnect=True),
+        )
+        assert watcher_running_during_discovery == [True]
+        assert entry.watcher_task is not None and not entry.watcher_task.done()
+        assert entry.expired is False
+
+        # Forced reconnect after endpoint URL changes stops active task watchers BEFORE discovery I/O.
+        assert context.server_registry is not None
+        context.server_registry.registry["jobs"] = cfg_v2
+        await aggregator.attach_server(
+            server_name="jobs",
+            options=MCPAttachOptions(force_reconnect=True),
+        )
+        assert watcher_running_during_discovery == [True, False]
+        assert entry.watcher_task is None
+        assert entry.expired is True
+    finally:
+        await aggregator.tasks.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["ready", "failure", "cancel", "deferred"])
+async def test_fullscreen_stdio_startup_overlaps_handshakes_but_commits_in_order(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    monkeypatch.setattr("fast_agent.mcp.mcp_aggregator.startup_screen_pending", lambda: True)
+    configs = {
+        name: MCPServerSettings(
+            name=name, transport="stdio", command="echo", load_on_start=name != "lazy"
+        )
+        for name in ("alpha", "lazy", "beta")
+    }
+    second_started = asyncio.Event()
+    first_can_finish = asyncio.Event()
+    connected: list[str] = []
+    disconnected: list[str] = []
+    discovered: list[str] = []
+
+    class Manager:
+        async def disconnect_server(self, server_name: str) -> None:
+            disconnected.append(server_name)
+
+    class Servers(MCPAggregator):
+        async def _connect_persistent_server(self, server_name, server_config, attach_options):
+            connected.append(server_name)
+            if server_name == "alpha":
+                await first_can_finish.wait()
+                if outcome == "failure":
+                    raise RuntimeError("startup failed")
+            else:
+                second_started.set()
+                if outcome == "cancel":
+                    await asyncio.Event().wait()
+            return self._create_callback_runtime(server_name)
+
+        async def get_capabilities(self, server_name: str):
+            return ServerCapabilities.model_validate({"tools": {}})
+
+        async def _execute_on_server(
+            self, server_name, operation_type, operation_name, method_name, *args, **kwargs
+        ):
+            assert method_name == "list_tools"
+            discovered.append(server_name)
+            return ListToolsResult(tools=[])
+
+    agg = Servers(server_names=list(configs), context=_build_context(configs))
+    agg._persistent_connection_manager = cast("MCPConnectionManager", Manager())
+    agg._owns_connection_manager = True
+    task = asyncio.create_task(agg.load_servers())
+    try:
+        await asyncio.wait_for(second_started.wait(), timeout=2)
+        assert sorted(connected) == ["alpha", "beta"]
+        assert agg.list_attached_servers() == []
+        if outcome == "deferred":
+            # A registry change while alpha is attaching must not strand beta's connection.
+            beta = agg._require_server_registry().get_server_config("beta")
+            assert beta is not None
+            beta.load_on_start = False
+        if outcome == "cancel":
+            task.cancel()
+        else:
+            first_can_finish.set()
+        if outcome == "ready":
+            await task
+            assert discovered == ["alpha", "beta"]
+            assert agg.list_attached_servers() == ["alpha", "beta"]
+        elif outcome == "deferred":
+            await task
+            assert agg.list_attached_servers() == ["alpha"]
+            assert disconnected == ["beta"]
+        else:
+            with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):
+                await task
+            assert sorted(disconnected) == ["alpha", "beta"]
+            assert agg.list_attached_servers() == []
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

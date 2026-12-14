@@ -7,10 +7,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
 
-from mcp_types import TextContent
-
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     from fast_agent.agents.agent_types import AgentConfig
@@ -149,6 +148,14 @@ class PluginCommandAction:
     handler: PluginCommandActionFunction
 
 
+class TerminalInteractionUnavailable(RuntimeError):
+    """The host cannot hand off the terminal; the plugin can return a text result instead."""
+
+
+def _no_interactive_terminal() -> AbstractContextManager[None]:
+    raise TerminalInteractionUnavailable("This command host has no interactive terminal.")
+
+
 @dataclass(slots=True)
 class PluginCommandActionContext:
     """Runtime context passed to plugin command actions."""
@@ -162,6 +169,7 @@ class PluginCommandActionContext:
     is_tui: bool = False
     is_acp: bool = False
     user_turn_usage: tuple["UserTurnUsage", ...] = ()
+    terminal_interaction: Callable[[], AbstractContextManager[None]] = _no_interactive_terminal
 
     @property
     def agent_name(self) -> str:
@@ -202,6 +210,8 @@ class PluginCommandActionContext:
         }
         if note:
             payload["note"] = note
+
+        from mcp_types import TextContent
 
         channels = dict(message.channels or {})
         existing = list(channels.get(FAST_AGENT_AUDIT_CHANNEL, ()))

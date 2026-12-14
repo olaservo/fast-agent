@@ -44,6 +44,14 @@ FAST_AGENT_TOOL_METADATA = "fast-agent-tool-metadata"
 FAST_AGENT_TOOL_TIMING = "fast-agent-tool-timing"
 BUILTIN_SUBAGENT_TOOL_NAME = "subagent"
 """Reserved name of the built-in one-shot subagent tool."""
+EVENTS_TOOL_NAME = "events"
+"""Reserved name of the built-in MCP Events subscription tool."""
+READ_MCP_SKILL_TOOL_NAME = "read_mcp_skill"
+"""Reserved name of the built-in runtime MCP Skills (SEP-2640) tool."""
+MCP_SKILLS_FINGERPRINT_META = "fast_agent_mcp_skills_fingerprint"
+IMAGE_DISPLAY_META = "fast_agent_image_display"
+"""Image block metadata for terminal display: ``{"label": str, "uri": str}`` (e.g. a saved file)."""
+"""Message metadata key fingerprinting the injected <fastagent:mcp-skills> catalog snapshot."""
 FAST_AGENT_SUBAGENT_RESULT_METADATA = "fast-agent-subagent"
 """Tool-result ``_meta`` key for built-in subagent execution details."""
 FAST_AGENT_PTC_VALUE = "fast-agent-ptc-value"
@@ -93,6 +101,12 @@ DEFAULT_STREAMING_TIMEOUT = 150.0
 
 DEFAULT_HIGH_REASONING_STREAMING_TIMEOUT = 300.0
 """Default stream idle timeout for high, xhigh, and max reasoning effort."""
+
+DEFAULT_GENERIC_STREAMING_TIMEOUT = 300.0
+"""Default mid-stream idle timeout floor in seconds for Provider.GENERIC."""
+
+DEFAULT_GENERIC_STREAM_START_TIMEOUT = 600.0
+"""Default stream-start / TTFT timeout floor in seconds for Provider.GENERIC."""
 
 MIN_PROCESS_POLL_WAIT_SECONDS = 10
 """Minimum positive managed-process wait exposed to models."""
@@ -230,3 +244,4 @@ DOCUMENTED_ENV_VARS = (
 SHELL_NOTICE_PREFIX = "[yellow][bold]Agents have shell[/bold][/yellow]"
 
 MCP_EVENTS_BLOCK_META = "fast-agent-mcp-events"
+MCP_TASKS_BLOCK_META = "fast-agent-mcp-tasks"

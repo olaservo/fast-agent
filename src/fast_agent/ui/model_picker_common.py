@@ -80,6 +80,8 @@ class ProviderOption:
     overlay_group: bool = False
     disabled_reason: str | None = None
     credential_label: str | None = None
+    oauth_pending: bool = False
+    oauth_ready: bool | None = None
 
     @property
     def option_key(self) -> str:
@@ -109,7 +111,9 @@ class ModelCapabilities:
     reasoning_values: tuple[str, ...]
     default_reasoning: str
     web_search_supported: bool
+    context_window: int | None
     supports_long_context: bool
+    long_context_enabled: bool
     long_context_window: int | None
     cache_ttl_default: str | None
 
@@ -155,6 +159,7 @@ def provider_credential_summary(
     config_payload: dict[str, Any],
     *,
     copilot_authenticated: bool = False,
+    defer_oauth: bool = False,
 ) -> ProviderCredentialSummary:
     """Return whether a provider is usable and a short credential source label."""
     if provider == Provider.COPILOT:
@@ -176,6 +181,28 @@ def provider_credential_summary(
     if ProviderKeyManager.get_env_var(provider.config_name):
         return ProviderCredentialSummary(active=True, label="env")
 
+    if provider in {Provider.CODEX_RESPONSES, Provider.XAI}:
+        return (
+            ProviderCredentialSummary(False) if defer_oauth else oauth_credential_summary(provider)
+        )
+
+    if provider == Provider.HUGGINGFACE and _huggingface_hub_is_active(config_payload):
+        return ProviderCredentialSummary(active=True, label="hf login")
+
+    if provider == Provider.GOOGLE and _google_vertex_is_active(config_payload):
+        return ProviderCredentialSummary(active=True, label="Vertex")
+
+    if provider == Provider.AZURE and _azure_default_credential_is_active(config_payload):
+        return ProviderCredentialSummary(active=True, label="Azure default")
+
+    if provider in {Provider.FAST_AGENT, Provider.GENERIC}:
+        return ProviderCredentialSummary(active=True, label="local")
+
+    return ProviderCredentialSummary(active=False)
+
+
+def oauth_credential_summary(provider: Provider) -> ProviderCredentialSummary:
+    """Probe stored credentials separately from any API key (xAI Fast requires OAuth)."""
     if provider == Provider.CODEX_RESPONSES:
         from fast_agent.cli.codex_oauth_display import codex_oauth_source_label
         from fast_agent.llm.provider.openai.codex_oauth import get_codex_token_status
@@ -203,19 +230,7 @@ def provider_credential_summary(
             return ProviderCredentialSummary(active=True, label=label)
         return ProviderCredentialSummary(active=False)
 
-    if provider == Provider.HUGGINGFACE and _huggingface_hub_is_active(config_payload):
-        return ProviderCredentialSummary(active=True, label="hf login")
-
-    if provider == Provider.GOOGLE and _google_vertex_is_active(config_payload):
-        return ProviderCredentialSummary(active=True, label="Vertex")
-
-    if provider == Provider.AZURE and _azure_default_credential_is_active(config_payload):
-        return ProviderCredentialSummary(active=True, label="Azure default")
-
-    if provider in {Provider.FAST_AGENT, Provider.GENERIC}:
-        return ProviderCredentialSummary(active=True, label="local")
-
-    return ProviderCredentialSummary(active=False)
+    raise ValueError(f"Unsupported OAuth provider: {provider}")
 
 
 def _catalog_options_from_entries(
@@ -364,6 +379,7 @@ def build_snapshot(
     config_payload: dict[str, Any] | None = None,
     start_path: Path | None = None,
     copilot_authenticated: bool = False,
+    defer_oauth: bool = False,
 ) -> ModelPickerSnapshot:
     if config_payload is None:
         settings = get_settings(str(config_path) if config_path else None)
@@ -371,7 +387,10 @@ def build_snapshot(
 
     credential_by_provider = {
         provider: provider_credential_summary(
-            provider, config_payload, copilot_authenticated=copilot_authenticated
+            provider,
+            config_payload,
+            copilot_authenticated=copilot_authenticated,
+            defer_oauth=defer_oauth,
         )
         for provider in PICKER_PROVIDER_ORDER
     }
@@ -380,7 +399,10 @@ def build_snapshot(
     }
     # Keep catalog-configured providers (env/config) even if they are not in the
     # picker order helper path above.
-    active_providers.update(ModelSelectionCatalog.configured_providers(config_payload))
+    # The catalog fallback reads OAuth stores too, including refreshes. The
+    # startup picker checks these after painting, not a second time here.
+    if not defer_oauth:
+        active_providers.update(ModelSelectionCatalog.configured_providers(config_payload))
 
     providers: list[ProviderOption] = []
     overlay_registry = _load_overlay_registry_for_snapshot(
@@ -448,6 +470,11 @@ def build_snapshot(
                     else None
                 ),
                 credential_label=summary.label if provider in active_providers else None,
+                oauth_pending=defer_oauth
+                and (
+                    provider == Provider.XAI
+                    or (provider == Provider.CODEX_RESPONSES and not summary.active)
+                ),
             )
         )
 
@@ -719,8 +746,10 @@ def model_options_for_provider(
 
         oauth_only = {(Provider.XAI, model) for model in XAI_OAUTH_ONLY_MODELS}
         # Fast uses OAuth even when ordinary Grok requests use an API key.
-        status = get_xai_token_status()
-        oauth_ready = bool(status.get("present")) and not bool(status.get("expired"))
+        oauth_ready = provider_option.oauth_ready
+        if oauth_ready is None and not provider_option.oauth_pending:
+            status = get_xai_token_status()
+            oauth_ready = bool(status.get("present")) and not bool(status.get("expired"))
         return [
             replace(
                 option,
@@ -735,6 +764,7 @@ def model_options_for_provider(
 
 def model_capabilities(model_spec: str) -> ModelCapabilities:
     from fast_agent.llm.model_factory import ModelFactory
+    from fast_agent.llm.provider.copilot.models import get_copilot_model
 
     resolved = ModelFactory.resolve_model_spec(model_spec)
     parsed = resolved.model_config
@@ -745,7 +775,6 @@ def model_capabilities(model_spec: str) -> ModelCapabilities:
     )
     long_context_window = resolved.long_context_window
     cache_ttl_default = resolved.cache_ttl
-    supports_long_context = long_context_window is not None
 
     return ModelCapabilities(
         provider=parsed.provider,
@@ -755,11 +784,17 @@ def model_capabilities(model_spec: str) -> ModelCapabilities:
         web_search_supported=(
             parsed.provider in {Provider.RESPONSES, Provider.CODEX_RESPONSES, Provider.XAI}
             or (
+                parsed.provider == Provider.COPILOT
+                and get_copilot_model(parsed.model_name).supports_web_search
+            )
+            or (
                 parsed.provider == Provider.ANTHROPIC
                 and resolved.anthropic_web_search_version is not None
             )
         ),
-        supports_long_context=supports_long_context,
+        context_window=resolved.context_window,
+        supports_long_context=long_context_window is not None and parsed.context_window is None,
+        long_context_enabled=parsed.long_context,
         long_context_window=long_context_window,
         cache_ttl_default=cache_ttl_default,
     )

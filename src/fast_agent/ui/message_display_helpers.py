@@ -11,11 +11,10 @@ from fast_agent.integrations.hc_children import (
     hc_message_heading,
     unwrap_hc_message,
 )
-from fast_agent.mcp.events_subscriptions import (
-    EVENT_MESSAGE_PREAMBLE,
-    MCP_EVENTS_BLOCK_META,
-    is_mcp_events_message,
-    mcp_events_heading,
+from fast_agent.mcp.background_wake import (
+    is_mcp_wake_message,
+    mcp_wake_heading,
+    mcp_wake_summary_text,
 )
 from fast_agent.mcp.helpers.content_helpers import (
     get_text,
@@ -25,7 +24,11 @@ from fast_agent.mcp.helpers.content_helpers import (
 )
 from fast_agent.ptc.catalog import TOOL_SOURCES_FINGERPRINT_META
 from fast_agent.ptc.context_blocks import is_generated_ptc_context_block
-from fast_agent.ptc.mentions import TOOL_DEFINITIONS_META, TOOL_MENTION_SERVER
+from fast_agent.ptc.mentions import (
+    LATE_TOOL_DEFINITIONS_META,
+    TOOL_DEFINITIONS_META,
+    TOOL_MENTION_SERVER,
+)
 from fast_agent.types import LlmStopReason
 from fast_agent.utils.tool_names import (
     EXECUTE_TOOL_NAME,
@@ -65,7 +68,7 @@ def extract_user_attachments(message: PromptMessageExtended) -> list[str]:
     attachments: list[str] = []
     for content in message.content:
         meta = content.meta or {}
-        if TOOL_SOURCES_FINGERPRINT_META in meta:
+        if TOOL_SOURCES_FINGERPRINT_META in meta or LATE_TOOL_DEFINITIONS_META in meta:
             continue
         if TOOL_DEFINITIONS_META in meta:
             names = meta[TOOL_DEFINITIONS_META]
@@ -134,24 +137,6 @@ def _message_display_text(message: PromptMessageExtended, *, unwrap_hc: bool = F
     return unwrap_hc_message(text) if unwrap_hc else text
 
 
-def _mcp_events_display_text(message: PromptMessageExtended) -> str:
-    from mcp_types import TextContent
-
-    parts: list[str] = []
-    for content in message.content:
-        if not isinstance(content, TextContent):
-            continue
-        if MCP_EVENTS_BLOCK_META not in (content.meta or {}):
-            continue
-        text = content.text
-        if text.startswith(EVENT_MESSAGE_PREAMBLE):
-            stripped = text[len(EVENT_MESSAGE_PREAMBLE) :].lstrip("\n")
-            text = stripped or text
-        if text:
-            parts.append(text)
-    return "\n\n".join(parts)
-
-
 def _message_text(message: PromptMessageExtended) -> str:
     from mcp_types import TextContent
 
@@ -169,8 +154,8 @@ def _message_text(message: PromptMessageExtended) -> str:
         text = get_text(content)
         if text is not None:
             return text
-    if is_mcp_events_message(message):
-        return _mcp_events_display_text(message)
+    if is_mcp_wake_message(message):
+        return mcp_wake_summary_text(message)
     return ""
 
 
@@ -203,9 +188,9 @@ def build_user_message_display(
 
 
 def _user_message_sender_heading(message: PromptMessageExtended) -> str | None:
-    events_heading = mcp_events_heading(message)
-    if events_heading is not None:
-        return events_heading
+    wake_heading = mcp_wake_heading(message)
+    if wake_heading is not None:
+        return wake_heading
     return hc_message_heading([message.first_text()])
 
 

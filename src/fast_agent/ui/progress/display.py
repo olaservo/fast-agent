@@ -4,8 +4,8 @@ import json
 import math
 import os
 import time
-from collections.abc import Callable, Iterable
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager, suppress
 from copy import copy
 from itertools import groupby
 from pathlib import Path
@@ -43,6 +43,7 @@ from fast_agent.ui.prompt.turn_input import (
     queued_input_count,
 )
 from fast_agent.ui.prompt.turn_input_dock import render_turn_input_dock
+from fast_agent.ui.startup_screen import startup_screen, startup_screen_pending
 from fast_agent.ui.tool_call_ids import format_tool_call_id
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import collapse_whitespace
@@ -385,7 +386,10 @@ class SpinnerDescriptionColumn(ProgressColumn):
         return Text.assemble(description_text, spinner_text)
 
     def _render_activity_glyph(self, task: "Task") -> Text:
-        """Pulse spinner, or a depleting braille track while a process poll waits."""
+        """Pulse spinner, pause glyph when awaiting task input, or braille track for process poll."""
+        if bool(task.fields.get("is_task_input")):
+            return Text("⏸", style="bright_yellow bold")
+
         if bool(task.fields.get("is_compacting")):
             return Text(_format_compacting_track(task.elapsed or 0.0), style="cyan")
 
@@ -540,6 +544,7 @@ class RichProgressDisplay:
         self.console = console or default_console
         self.default_agent_name = default_agent_name
         self._lock = RLock()
+        self._observers: list[Callable[[ProgressEvent], None]] = []
         self._taskmap: dict[str, TaskID] = {}
         self._task_kind: dict[str, str] = {}
         self._folded_agent_progress: set[str] = set()
@@ -581,6 +586,7 @@ class RichProgressDisplay:
             transient=False,
         )
         self._paused = False
+        self._modal_pause_depth = 0
         self._stopped = False
         self._deferred_resume_at: float | None = None
         self._unsubscribe_turn_input: Callable[[], None] | None = None
@@ -625,6 +631,12 @@ class RichProgressDisplay:
                 return
             self._progress.refresh()
 
+    @property
+    def is_modal_paused(self) -> bool:
+        """True while inside a non-dock ``paused()`` scope (e.g., a modal dialog owns the terminal)."""
+        with self._lock:
+            return self._modal_pause_depth > 0
+
     def print_transcript(self, output: Console, renderable: RenderableType) -> None:
         """Print above live progress without racing its cursor reset and redraw."""
         if output is not self.console:
@@ -637,7 +649,13 @@ class RichProgressDisplay:
             output.print(renderable)
 
     def start(self) -> None:
-        """start"""
+        """Keep the event listener, but don't paint a Rich dock over the picker."""
+        screen = startup_screen.get()
+        if screen is not None and startup_screen_pending():
+            self.stop()
+            if screen.workbench is None:
+                screen.deferred_progress = self.start
+            return
         with self._lock:
             ensure_blocking_console()
             self._stopped = False
@@ -650,6 +668,9 @@ class RichProgressDisplay:
 
     def stop(self) -> None:
         """Stop and clear the progress display permanently."""
+        screen = startup_screen.get()
+        if screen is not None and screen.deferred_progress == self.start:
+            screen.deferred_progress = None
         with self._lock:
             ensure_blocking_console()
             # Mark as permanently stopped — resume() will be a no-op after this
@@ -887,10 +908,16 @@ class RichProgressDisplay:
             was_paused = self._paused
             was_dock_active = self._progress.dock_active
             had_pending_resume = self._deferred_resume_at is not None
+        if not keep_dock:
+            with self._lock:
+                self._modal_pause_depth += 1
         self.pause(keep_dock=keep_dock)
         try:
             yield
         finally:
+            if not keep_dock:
+                with self._lock:
+                    self._modal_pause_depth = max(0, self._modal_pause_depth - 1)
             if not was_paused or had_pending_resume:
                 self.resume()
             elif was_dock_active and not keep_dock:
@@ -1082,6 +1109,14 @@ class RichProgressDisplay:
                 formatted_tokens = f"▎[dim]◀[/dim] {escape_markup(tokens.strip())}".ljust(17 + 11)
                 return f"[{action_style}]{formatted_tokens}"
 
+        if event.action == ProgressAction.TOOL_PROGRESS and event.tool_event == "mcp_task":
+            if self._is_mcp_task_awaiting_input(event):
+                formatted_text = "▎[reverse] TASK INPUT [/reverse]".ljust(17 + 19)
+                return f"[bright_yellow bold]{formatted_text}"
+            tick = f" {int(event.progress)}" if event.progress is not None else ""
+            formatted_text = f"▎[reverse] MCP TASK [/reverse]{tick}".ljust(17 + 19)
+            return f"[{action_style}]{formatted_text}"
+
         icon = _ACTION_DESCRIPTION_ICONS.get(event.action, "•")
         label = (
             self._tool_progress_label(event)
@@ -1092,6 +1127,13 @@ class RichProgressDisplay:
             return f"[{action_style}]▎[dim]{icon}[/dim] {label} "
         formatted_text = f"▎[dim]{icon}[/dim] {label}".ljust(17 + 11)
         return f"[{action_style}]{formatted_text}"
+
+    @staticmethod
+    def _is_mcp_task_awaiting_input(event: ProgressEvent) -> bool:
+        if event.action != ProgressAction.TOOL_PROGRESS or event.tool_event != "mcp_task":
+            return False
+        details = event.details or ""
+        return "awaiting browser input" in details or "input_required" in details
 
     @staticmethod
     def _is_process_poll_event(event: ProgressEvent) -> bool:
@@ -1159,6 +1201,7 @@ class RichProgressDisplay:
             ),
             "task_name": task_name,
             "is_process_poll": is_process_poll,
+            "is_task_input": self._is_mcp_task_awaiting_input(event),
             "is_subagent_monitor": event.tool_event == "subagent_monitor",
             "agent_name": event.agent_name,
             "is_compacting": event.action
@@ -1236,6 +1279,7 @@ class RichProgressDisplay:
             ProgressAction.READY,
             ProgressAction.LOADED,
             ProgressAction.RESOURCE_READ,
+            ProgressAction.UPDATED,
         }:
             # Keep lifecycle transitions visible very briefly, then clear them.
             # This prevents idle/inactive agents from permanently cluttering the board.
@@ -1327,8 +1371,21 @@ class RichProgressDisplay:
         # permanently pinning stale "Error" rows in the live progress board.
         self._drop_task(task_name, task_id)
 
+    @contextmanager
+    def observe(self, fn: Callable[[ProgressEvent], None]) -> Generator[None]:
+        """Register a read-only observer invoked on every progress event, even when stopped."""
+        self._observers.append(fn)
+        try:
+            yield
+        finally:
+            with suppress(ValueError):
+                self._observers.remove(fn)
+
     def update(self, event: ProgressEvent) -> None:
         """Update the progress display with a new event."""
+        for fn in tuple(self._observers):
+            with suppress(Exception):
+                fn(event)
         is_process_poll = self._is_process_poll_event(event)
         if (
             interactive_display_mode() == "monitor_only"

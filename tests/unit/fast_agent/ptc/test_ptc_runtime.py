@@ -28,6 +28,7 @@ from typer._click.utils import strip_ansi
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.agents.tool_result_channels import build_tool_result_message
+from fast_agent.agents.tool_runner import ToolRunner
 from fast_agent.config import ProgrammaticToolCallingSettings, Settings, ShellSettings
 from fast_agent.constants import (
     FAST_AGENT_PTC_CALLS,
@@ -504,6 +505,8 @@ async def test_commands_still_running_at_the_end_are_reported(fails: bool) -> No
     assert "1 command returned while still running" in text
     assert "- process-1: `apt-get install -y r-base-core`" in text
     assert 'await process(action="wait", process_id="process-1")' in text
+    assert "Foreground commands still running when the session ends are terminated" in text
+    assert "background=True" in text
     assert "process-2" not in text
 
 
@@ -1284,6 +1287,8 @@ async def test_media_reaches_the_model_only_when_the_script_returns_its_handle(r
 
     assert not printed.is_error, _text(printed)
     assert "media_id" in _text(printed)
+    assert "Media:" not in _text(printed)
+    assert "Media:" not in _text(returned)
     assert [block.type for block in printed.content] == ["text"]
     assert not returned.is_error, _text(returned)
     assert [block.type for block in returned.content] == ["text", "image"]
@@ -1403,11 +1408,10 @@ async def test_stored_values_survive_tool_surface_changes(runtime) -> None:
     assert _text(loaded).endswith("Result:\n1"), _text(loaded)
 
 
-@pytest.mark.asyncio
-async def test_attach_media_from_code_stages_media_and_returns_a_handle_free_value(
-    tmp_path,
-) -> None:
+@pytest_asyncio.fixture
+async def media_agent(tmp_path: Path):
     PILImage.new("RGB", (4, 4), (0, 0, 255)).save(tmp_path / "pixel.png")
+    (tmp_path / "sample.pdf").write_bytes(b"%PDF-1.4\n")
     environment = LocalEnvironment(logger=get_logger(__name__), working_directory=tmp_path)
     agent = McpAgent(
         AgentConfig(name="ptc-attach", servers=[], shell=True),
@@ -1420,22 +1424,100 @@ async def test_attach_media_from_code_stages_media_and_returns_a_handle_free_val
         ),
     )
     try:
-        await agent.list_tools()
-        from_code = await agent.call_tool(
-            PTC_TOOL_NAME, {"code": "await attach_media(source='pixel.png')"}, "call-1"
-        )
-        staged_from_code = agent._consume_pending_media_attachments()
-        direct = await agent.call_tool("attach_media", {"source": "pixel.png"}, "call-2")
-
-        assert not from_code.is_error, _text(from_code)
-        assert '"staged": true' in _text(from_code)
-        assert [block.type for block in from_code.content] == ["text"]
-        assert [block.type for block in staged_from_code] == ["image"]
-        assert FAST_AGENT_PTC_VALUE not in (direct.meta or {})
-        assert "Staged pixel.png" in _text(direct)
+        yield agent
     finally:
         await agent.shutdown()
         await environment.close()
+
+
+@pytest.mark.asyncio
+async def test_attach_media_from_code_stages_media_and_returns_a_handle_free_value(
+    media_agent: McpAgent,
+) -> None:
+    agent = media_agent
+    tools = await agent.list_tools()
+    sandbox = next(tool for tool in tools.tools if tool.name == PTC_TOOL_NAME)
+    assert "await attach_media(source=...)" in (sandbox.description or "")
+    assert "receipt, not a media handle" in (sandbox.description or "")
+    from_code = await agent.call_tool(
+        PTC_TOOL_NAME, {"code": "await attach_media(source='pixel.png')"}, "call-1"
+    )
+    staged_from_code = agent._consume_pending_media_attachments()
+    direct = await agent.call_tool("attach_media", {"source": "pixel.png"}, "call-2")
+
+    assert not from_code.is_error, _text(from_code)
+    assert '"staged": true' in _text(from_code)
+    assert "Media: 1 staged for next turn." in _text(from_code)
+    assert [block.type for block in from_code.content] == ["text"]
+    assert [block.type for block in staged_from_code] == ["image"]
+    assert FAST_AGENT_PTC_VALUE not in (direct.meta or {})
+    assert "Staged pixel.png" in _text(direct)
+
+
+@pytest.mark.asyncio
+async def test_media_feedback_tracks_each_script_and_outbound_blocks(media_agent: McpAgent) -> None:
+    agent = media_agent
+    await agent.list_tools()
+    assigned = await agent.call_tool(
+        PTC_TOOL_NAME, {"code": "receipt = await attach_media(source='pixel.png')"}, "one"
+    )
+    assert "Media: 1 staged for next turn." in _text(assigned)
+    assert "no output" not in _text(assigned)
+
+    # Another script in the same turn must not count the first script's pending image.
+    mixed = await agent.call_tool(
+        PTC_TOOL_NAME,
+        {
+            "code": (
+                "results = await asyncio.gather(*[settle(attach_media(source=f)) "
+                "for f in ['pixel.png', 'sample.pdf', 'missing.png']])\n"
+                "raise RuntimeError('later error')"
+            )
+        },
+        "two",
+    )
+    assert mixed.is_error and "later error" in _text(mixed), _text(mixed)
+    assert "Media: 2 staged for next turn; 1 failed." in _text(mixed), _text(mixed)
+    runner = ToolRunner(agent=agent, messages=[])
+    runner._stage_tool_response(agent._finalize_tool_results({"one": assigned, "two": mixed}))
+    media = runner.delta_messages[-1]
+    assert media.role == "user"
+    assert sorted(block.type for block in media.content) == ["image", "image", "resource"]
+    assert not agent._consume_pending_media_attachments()
+
+    failed = await agent.call_tool(
+        PTC_TOOL_NAME, {"code": "await attach_media(source='missing.png')"}, "three"
+    )
+    assert failed.is_error
+    assert "Media: 0 staged for next turn; 1 failed." in _text(failed)
+    assert not agent._consume_pending_media_attachments()
+
+
+@pytest.mark.asyncio
+async def test_printed_receipt_does_not_duplicate_attachment(media_agent: McpAgent) -> None:
+    await media_agent.list_tools()
+    result = await media_agent.call_tool(
+        PTC_TOOL_NAME, {"code": "print(await attach_media(source='pixel.png'))"}, "print"
+    )
+    assert not result.is_error, _text(result)
+    assert "Media: 1 staged for next turn." in _text(result)
+    assert "media_id" not in _text(result)
+    assert [block.type for block in result.content] == ["text"]
+    assert len(media_agent._consume_pending_media_attachments()) == 1
+
+
+@pytest.mark.asyncio
+async def test_same_named_user_tool_cannot_report_built_in_staging(runtime) -> None:
+    runtime.model_tools([Tool(name="attach_media", input_schema={"type": "object"})])
+    assert "automatically stages media" not in runtime.tool().description
+
+    async def dispatch(name, arguments, call_id):
+        return CallToolResult(content=[], meta={FAST_AGENT_PTC_VALUE: {"staged": True}})
+
+    result = await runtime.execute({"code": "print(await attach_media())"}, dispatch)
+    assert not result.is_error, _text(result)
+    assert "staged" in _text(result)
+    assert "Media:" not in _text(result)
 
 
 @pytest.mark.asyncio
@@ -1966,3 +2048,140 @@ async def test_nested_ptc_calls_record_start_offset_and_timing_ms(runtime) -> No
     [err_record] = (err_result.meta or {})[FAST_AGENT_PTC_CALLS]
     assert err_record["status"] == "raised"
     assert isinstance(err_record["timing_ms"], float) and err_record["timing_ms"] >= 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("type_check", [True, False])
+async def test_monty_1_7_error_hints_for_unsupported_imports_and_syntax(
+    type_check: bool,
+) -> None:
+    from fast_agent.tools.shell_tool_definitions import build_ptc_shell_tool
+
+    shell_tool = programmatic_shell_tool(build_ptc_shell_tool(shell_name="bash"))
+    rt = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(enabled=True, type_check=type_check)
+    )
+    rt.model_tools([shell_tool])
+    dispatcher = RecordingDispatcher()
+    try:
+        # subprocess import
+        sub_res = await rt.execute({"code": "import subprocess"}, dispatcher)
+        assert sub_res.is_error
+        sub_text = _text(sub_res)
+        assert "Hint:" in sub_text
+        assert "await shell(command=...)" in sub_text
+
+        # Unsupported stdlib modules
+        for mod in ("io", "string", "difflib", "heapq", "struct"):
+            mod_res = await rt.execute({"code": f"import {mod}"}, dispatcher)
+            assert mod_res.is_error, mod
+            mod_text = _text(mod_res)
+            assert "Hint:" in mod_text, mod
+            assert 'await shell(command="python3 script.py")' in mod_text, mod
+
+        # Unsupported syntax parser constructs
+        syntax_cases = [
+            ("x = [1, 2]\ndel x[0]", "'del' statement"),
+            ("def f():\n    yield 1", "yield expressions"),
+            ("class A:\n    @property\n    def x(self):\n        return 1", "method decorators"),
+            ("async def f(xs):\n    async for x in xs:\n        pass", "async for loops"),
+            ("try:\n    pass\nexcept* ValueError:\n    pass", "exception groups"),
+        ]
+        for code, expected_fragment in syntax_cases:
+            res = await rt.execute({"code": code}, dispatcher)
+            assert res.is_error, code
+            txt = _text(res)
+            assert "Hint: Monty does not support" in txt, (code, txt)
+            assert expected_fragment in txt, (code, txt)
+            assert 'await shell(command="python3 script.py")' in txt, (code, txt)
+
+        # @staticmethod / @classmethod (type_check=True: unresolved-reference; False: parser error)
+        for dec in ("staticmethod", "classmethod"):
+            code = f"class A:\n    @{dec}\n    def f():\n        return 1"
+            res = await rt.execute({"code": code}, dispatcher)
+            assert res.is_error, dec
+            txt = _text(res)
+            assert "Hint: Monty does not support" in txt, (dec, txt)
+
+        # super()
+        super_code = (
+            "class A:\n    pass\nclass B(A):\n    def f(self):\n        return super()\nB().f()"
+        )
+        super_res = await rt.execute({"code": super_code}, dispatcher)
+        assert super_res.is_error
+        super_text = _text(super_res)
+        assert "Hint: Monty does not support `super()`" in super_text
+
+        # Subclassing builtins / Exception
+        for base in ("list", "Exception"):
+            sub_cls_res = await rt.execute({"code": f"class Sub({base}):\n    pass"}, dispatcher)
+            assert sub_cls_res.is_error, base
+            sub_cls_text = _text(sub_cls_res)
+            assert (
+                "Hint: Monty only supports inheriting from user-defined classes or `object`"
+                in sub_cls_text
+            )
+            assert 'await shell(command="python3 script.py")' in sub_cls_text
+    finally:
+        await rt.close()
+
+
+@pytest.mark.asyncio
+async def test_ptc_background_true_processes_are_not_flagged_as_incomplete_foreground_work() -> (
+    None
+):
+    from fast_agent.constants import FAST_AGENT_PTC_VALUE, FAST_AGENT_SHELL_PROCESS_METADATA
+
+    class _BgDispatcher:
+        async def __call__(
+            self, name: str, arguments: dict[str, Any], call_id: str | None = None
+        ) -> CallToolResult:
+            del name, call_id
+            is_bg = bool(arguments.get("background"))
+            return CallToolResult(
+                content=[TextContent(type="text", text="started")],
+                meta={
+                    FAST_AGENT_PTC_VALUE: {
+                        "stdout": "",
+                        "stderr": "",
+                        "exit_code": None,
+                        "status": "running",
+                        "process_id": "process-bg" if is_bg else "process-fg",
+                        "truncated": False,
+                    },
+                    FAST_AGENT_SHELL_PROCESS_METADATA: {
+                        "process_id": "process-bg" if is_bg else "process-fg",
+                        "lifecycle": "persistent" if is_bg else "session",
+                        "process_status": "running",
+                    },
+                },
+            )
+
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
+    runtime.model_tools(
+        [
+            Tool(
+                name="shell",
+                description="Run shell",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "background": {"type": "boolean"},
+                    },
+                },
+            )
+        ]
+    )
+    try:
+        bg_only = await runtime.execute(
+            {
+                "code": "r = await shell(command='qemu-system-x86_64 -daemonize', background=True)\nprint(r['status'])"
+            },
+            _BgDispatcher(),
+        )
+        bg_text = _text(bg_only)
+        assert not bg_only.is_error
+        assert "returned while still running" not in bg_text
+    finally:
+        await runtime.close()

@@ -21,6 +21,13 @@ if TYPE_CHECKING:
         PluginCommandActionImage,
         PluginCommandActionSpec,
     )
+    from fast_agent.command_actions.runtime import PluginRuntime
+    from fast_agent.config import Settings
+    from fast_agent.human_input.tool_review_prompt import (
+        ToolReviewItem,
+        ToolReviewOutcome,
+        ToolReviewPrompter,
+    )
     from fast_agent.llm.usage_tracking import TurnUsage
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
@@ -41,6 +48,26 @@ PluginUpdateStatus = CommonMarketplaceUpdateStatus | Literal["invalid_local_plug
 
 
 @dataclass(frozen=True)
+class PluginToolSpec:
+    plugin_name: str
+    name: str
+    description: str | None
+    handler: str
+
+
+@dataclass(frozen=True, slots=True)
+class PluginToolContext:
+    """Live runtime context injected into plugin tools that declare a ``ctx`` parameter."""
+
+    plugin_name: str
+    agent_name: str
+    settings: Settings
+    config: Mapping[str, object]
+    session_cwd: Path
+    runtime: PluginRuntime
+
+
+@dataclass(frozen=True)
 class PluginManifest:
     schema_version: int
     name: str
@@ -50,6 +77,8 @@ class PluginManifest:
     post_user_turn: PluginPostUserTurnSpec | None
     path: Path
     tool_call_review: PluginToolCallReviewSpec | None = None
+    tools: dict[str, PluginToolSpec] = field(default_factory=dict)
+    tools_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -98,6 +127,9 @@ class PluginPostUserTurnContext:
     may be folded; see ``restore_process_poll_history``)."""
     session_id: str | None = None
     """The active session ID, if the turn belongs to a session."""
+    core_rendered: frozenset[str] = frozenset()
+    """Telemetry facets fast-agent already rendered for this turn (for example
+    ``"cost"`` or ``"perf"``), so plugins can avoid repeating them."""
 
 
 class PluginPostUserTurnFunction(Protocol):
@@ -113,6 +145,7 @@ class PluginToolCall:
     id: str
     name: str
     arguments: Mapping[str, object]
+    server_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +166,54 @@ class PluginToolCallReviewContext:
     tool_calls: tuple[PluginToolCall, ...]
     config: Mapping[str, object]
     """The plugin's mapping from ``plugins.config.<plugin-name>``."""
+    prompter: ToolReviewPrompter | None = None
+
+    async def request_review(
+        self,
+        items: Sequence[ToolReviewItem | PluginToolCall] | None = None,
+        *,
+        title: str | None = None,
+    ) -> ToolReviewOutcome:
+        """Ask the human about ``items`` (default: all pending calls). Never blocks headless runs."""
+        from fast_agent.human_input.tool_review_prompt import (
+            ToolReviewDecision,
+            ToolReviewItem,
+            ToolReviewOutcome,
+            ToolReviewRequest,
+        )
+
+        raw_items = self.tool_calls if items is None else items
+        chosen = tuple(
+            item if isinstance(item, ToolReviewItem) else ToolReviewItem(call=item)
+            for item in raw_items
+        )
+        if self.prompter is None:
+            return ToolReviewOutcome(
+                decisions={
+                    item.call.id: ToolReviewDecision(call_id=item.call.id, verdict="deny")
+                    for item in chosen
+                },
+                available=False,
+            )
+
+        outcome = await self.prompter(
+            ToolReviewRequest(
+                plugin_name=self.plugin_name,
+                agent_name=self.agent_name,
+                items=chosen,
+                title=title,
+            )
+        )
+        # Fail-closed: any requested call missing from prompter decisions is denied.
+        if any(item.call.id not in outcome.decisions for item in chosen):
+            filled = dict(outcome.decisions)
+            for item in chosen:
+                filled.setdefault(
+                    item.call.id,
+                    ToolReviewDecision(call_id=item.call.id, verdict="deny"),
+                )
+            return ToolReviewOutcome(decisions=filled, available=outcome.available)
+        return outcome
 
 
 type PluginToolCallReviewResult = Mapping[str, str] | None
@@ -152,6 +233,7 @@ class PluginContributions:
     commands: dict[str, PluginCommandActionSpec]
     post_user_turn: dict[str, PluginPostUserTurnSpec]
     tool_call_review: dict[str, PluginToolCallReviewSpec] = field(default_factory=dict)
+    tools: dict[str, PluginToolSpec] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

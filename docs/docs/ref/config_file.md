@@ -119,6 +119,16 @@ With local shell access, every model gets the same keyword-only functions:
 - `subagent`, `attach_media`, `get_resource`, `generate_image`, and `edit_image` keep their names when enabled.
   The code tool remains `exec_sandbox` (JSON `code` or freeform `input`).
 
+Inside `exec_sandbox`, `await attach_media(source="frame.png")` stages the file for the
+next model call immediately. Its return value is a receipt: printing, assigning or returning
+it doesn't affect staging. The script status reports staged and failed attachments even if
+the script later raises. A staged item isn't confirmation that the provider processed it.
+
+By contrast, a function that returns an image, audio or binary resource as tool output
+gives the script a `{"media_id": ...}` handle. Include the handle in the final expression
+to show that media; printing it only shows the handle. You can return a list of selected
+handles. Structured results carry handles in `content` alongside `structured_content`.
+
 Return values are unchanged.
 Local Python function tools annotated with a JSON type (`bool`, `int`, `float`, `None`,
 `list[...]`, `dict[str, ...]` and unions of those) give code the value itself (`-> int`
@@ -168,8 +178,9 @@ once for `shell`; hooks still see the outer code tool. MCP tools merely named
 
 !!! warning "Local POSIX only"
     PTC does not yet support Docker, remote, ACP-owned terminal/filesystem, custom
-    execution environments or non-POSIX hosts. A model default (such as GLM-5.3-Flash)
-    falls back to direct tools there; an explicit `--ptc`, `--ptc-all`, `ptc=on` or
+    execution environments or non-POSIX hosts (including native Windows, even
+    when using `pwsh`). A model default falls back to direct tools there; an
+    explicit `--ptc`, `--ptc-all`, `ptc=on` or
     `ptc.enabled: true` is rejected. With local shell/filesystem access
     enabled, sandbox file operations access the host working directory directly,
     without tool permission prompts; this is not a filesystem sandbox.
@@ -629,6 +640,7 @@ mcp:
     include_instructions: true
   client:
     auto_sampling: true
+    max_consecutive_wakes: 100  # 0 = no limit
   diagnostics:
     enabled: true
     timeline:
@@ -673,7 +685,10 @@ like `headers` and `auth` instead.
 
 `mcp.defaults` applies `protocol_mode`, `reconnect_on_disconnect`, and
 `include_instructions` only when omitted from a server. `mcp.client` contains
-client behavior such as `auto_sampling`. `mcp.diagnostics` controls diagnostics
+client behavior such as `auto_sampling`. `max_consecutive_wakes` is the number
+of wake-up turns in a row, from [MCP Events](../mcp/events.md) and
+[MCP Tasks](../mcp/tasks.md), after which an idle agent is no longer woken until
+you type a turn; `0` means no limit. `mcp.diagnostics` controls diagnostics
 collection and timeline display.
 
 See [Migrate MCP configuration](../mcp/migration.md) for the legacy path
@@ -1110,7 +1125,7 @@ image_gen:
   output_dir: .fast-agent/images
   # Optional OpenAI GPT-Image-2.6 complexity default: low | medium | high
   complexity: medium
-  # Optional resolution default: 1k | 2k (xAI Imagine) or 1k | 2k | 4k (Google Nano Banana)
+  # Optional resolution default: 1k | 2k (xAI Imagine) or 1k | 2k | 4k | 8k (Google Nano Banana; 8k requires gemini-nano-banana-3)
   resolution: 2k
 ```
 

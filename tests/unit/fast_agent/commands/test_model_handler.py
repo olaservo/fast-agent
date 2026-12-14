@@ -11,6 +11,7 @@ from fast_agent.commands.context import CommandContext
 from fast_agent.commands.handlers.model import (
     handle_model_fast,
     handle_model_reasoning,
+    handle_model_status,
     handle_model_switch,
     handle_model_task_budget,
     handle_model_verbosity,
@@ -41,6 +42,7 @@ from fast_agent.mcp.provider_management import ProviderManagedMCPAttachment, Pro
 from fast_agent.mcp_server_registry import ServerRegistry
 from fast_agent.ptc import PTC_BATCHING_INSTRUCTION, PTC_TOOL_NAME
 from fast_agent.session import SessionManager
+from tests.support.command_stubs import StubCommandIO as _StubIO
 
 
 def _build_overlay(
@@ -60,49 +62,6 @@ def _build_overlay(
         ),
         manifest_path=Path(f"/tmp/{name}.yaml"),
     )
-
-
-class _StubIO:
-    def __init__(self, *, model_selection_response: str | None = None) -> None:
-        self._model_selection_response = model_selection_response
-        self.last_initial_provider: str | None = None
-        self.last_default_model: str | None = None
-
-    async def emit(self, message):
-        return None
-
-    async def prompt_text(self, prompt: str, *, default=None, allow_empty=True):
-        return default
-
-    async def prompt_selection(self, prompt: str, *, options, allow_cancel=False, default=None):
-        return default
-
-    async def prompt_model_selection(
-        self,
-        *,
-        initial_provider=None,
-        default_model=None,
-    ):
-        self.last_initial_provider = initial_provider
-        self.last_default_model = default_model
-        return self._model_selection_response
-
-    async def prompt_argument(self, arg_name: str, *, description=None, required=True):
-        return None
-
-    async def display_history_turn(
-        self, agent_name: str, turn, *, turn_index=None, total_turns=None
-    ):
-        return None
-
-    async def display_history_overview(self, agent_name: str, history, usage=None):
-        return None
-
-    async def display_usage_report(self, agents):
-        return None
-
-    async def display_system_prompt(self, agent_name: str, system_prompt: str, *, server_count=0):
-        return None
 
 
 class _StubLLM:
@@ -337,6 +296,66 @@ class _StubAgentProvider:
         return {}
 
 
+def _ctx(
+    agent_or_llm: _StubLLM | _StubAgent | LlmAgent,
+    *,
+    shell_limit: int | None = None,
+    settings: Settings | None = None,
+    io: _StubIO | None = None,
+) -> CommandContext:
+    agent = (
+        _StubAgent(agent_or_llm, shell_limit=shell_limit)
+        if isinstance(agent_or_llm, _StubLLM)
+        else agent_or_llm
+    )
+    return CommandContext(
+        agent_provider=_StubAgentProvider(agent),
+        current_agent_name="test",
+        io=io or _StubIO(),
+        settings=settings or Settings(),
+    )
+
+
+def _texts(outcome: CommandOutcome) -> list[str]:
+    return [str(m.text) for m in outcome.messages]
+
+
+def _detail_rows(outcome: CommandOutcome) -> dict[str, str]:
+    rows: dict[str, str] = {}
+    if not outcome.messages:
+        return rows
+    for line in str(outcome.messages[0].text).splitlines():
+        if not line.strip():
+            continue
+        label, value = line.split("  ", maxsplit=1)
+        rows[label.strip()] = value.strip()
+    return rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "window", "lite"),
+    [
+        ("sol", "500,000 tokens", "off (enable with ?lite=on)"),
+        ("sol?long_context=true&lite=on", "872,000 tokens", "on"),
+        ("responses.gpt-6.2-astra?context=1m", "1,050,000 tokens", None),
+    ],
+)
+async def test_model_status_shows_effective_window_and_lite_mode(
+    model: str, window: str, lite: str | None
+) -> None:
+    settings = Settings()
+    agent = LlmAgent(AgentConfig(name="test"), context=Context(config=settings))
+    await agent.attach_llm(ModelFactory.create_factory(model))
+
+    rows = _detail_rows(
+        await handle_model_status(_ctx(agent, settings=settings), agent_name="test")
+    )
+
+    assert rows["Context window"] == window
+    assert rows.get("Responses Lite") == lite
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "compaction_settings", "expected"),
@@ -362,7 +381,21 @@ class _StubAgentProvider:
             CompactionSettings(auto=False),
             "provider-native (on-demand); auto-compaction off",
         ),
-        ("copilot.claude-sonnet-5.5", CompactionSettings(), "provider-native (in-request)"),
+        (
+            "copilot.claude-opus-5.5",
+            CompactionSettings(),
+            "provider-native (in-request); auto at 85% of context (850,000 tokens)",
+        ),
+        (
+            "copilot.claude-sonnet-5.5",
+            CompactionSettings(),
+            "provider-native (in-request); auto at 85% of context (850,000 tokens)",
+        ),
+        (
+            "copilot.claude-haiku-5.5?compact_at=40k",
+            CompactionSettings(),
+            "provider-native (in-request); auto at 50,000 tokens (5% of context)",
+        ),
         (
             "copilot.claude-sonnet-5.5?compaction=client",
             CompactionSettings(),
@@ -413,17 +446,12 @@ async def test_model_status_shows_effective_compaction(
     settings = Settings(compaction=compaction_settings)
     agent = LlmAgent(AgentConfig(name="test"), context=Context(config=settings))
     await agent.attach_llm(ModelFactory.create_factory(model))
-    ctx = CommandContext(
-        agent_provider=_StubAgentProvider(agent),
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=settings,
-    )
+    ctx = _ctx(agent, settings=settings)
 
-    outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
+    outcome = await handle_model_status(ctx, agent_name="test")
 
-    [line] = [str(m.text) for m in outcome.messages if str(m.text).startswith("Compaction:")]
-    assert line.startswith(f"Compaction: {expected}")
+    assert len(outcome.messages) == 1
+    assert _detail_rows(outcome)["Compaction"].startswith(expected)
 
 
 @pytest.mark.asyncio
@@ -441,12 +469,7 @@ async def test_model_reasoning_hf_disable_reports_effective_setting(
     settings = Settings()
     agent = LlmAgent(AgentConfig(name="test"), context=Context(config=settings))
     await agent.attach_llm(ModelFactory.create_factory(model))
-    ctx = CommandContext(
-        agent_provider=_StubAgentProvider(agent),
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=settings,
-    )
+    ctx = _ctx(agent, settings=settings)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=value)
 
@@ -460,23 +483,18 @@ async def test_model_reasoning_hf_disable_reports_effective_setting(
 @pytest.mark.asyncio
 async def test_model_reasoning_includes_shell_budget_details() -> None:
     llm = _StubLLM("claude-opus-4-6")
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=21120))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm, shell_limit=21120)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = [str(m.text) for m in outcome.messages]
+    assert len(outcome.messages) == 1
+    rows = _detail_rows(outcome)
 
-    assert "Provider: responses." in text_messages
-    assert "Selected model: claude-opus-4-6." in text_messages
-    assert "Display model: claude-opus-4-6." in text_messages
-    assert "Wire model: claude-opus-4-6." in text_messages
-    assert "Model max output tokens: 128000." in text_messages
-    assert "Shell output budget: 21120 bytes (~6.4k tokens, active runtime)." in text_messages
+    assert rows["Provider"] == "responses"
+    assert rows["Selected model"] == "claude-opus-4-6"
+    assert "Display model" not in rows
+    assert "Wire model" not in rows
+    assert rows["Max output"] == "128,000 tokens"
+    assert rows["Shell budget"] == "21,120 bytes (~6.4k tokens, active runtime)"
 
 
 @pytest.mark.asyncio
@@ -496,23 +514,17 @@ async def test_model_reasoning_is_overlay_aware_for_context_and_output_limits() 
             reasoning=None,
         ),
     )
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = [str(m.text) for m in outcome.messages]
+    rows = _detail_rows(outcome)
 
-    assert "Provider: anthropic." in text_messages
-    assert "Selected model: haikutiny." in text_messages
-    assert "Display model: haikutiny." in text_messages
-    assert "Wire model: claude-haiku-4-5." in text_messages
-    assert "Context window: 8192." in text_messages
-    assert "Model max output tokens: 1024." in text_messages
+    assert rows["Provider"] == "anthropic"
+    assert rows["Selected model"] == "haikutiny"
+    assert "Display model" not in rows
+    assert rows["Wire model"] == "claude-haiku-4-5"
+    assert rows["Context window"] == "8,192 tokens"
+    assert rows["Max output"] == "1,024 tokens"
 
 
 @pytest.mark.asyncio
@@ -527,9 +539,9 @@ async def test_model_reasoning_includes_config_override_budget_when_runtime_miss
     )
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = [str(m.text) for m in outcome.messages]
+    rows = _detail_rows(outcome)
 
-    assert "Shell output budget: 9000 bytes (~2.7k tokens, config override)." in text_messages
+    assert rows["Shell budget"] == "9,000 bytes (~2.7k tokens, config override)"
 
 
 @pytest.mark.asyncio
@@ -537,20 +549,15 @@ async def test_model_reasoning_includes_transport_details_for_configurable_model
     llm = _StubLLM("gpt-5.3-codex")
     llm.configured_transport = "websocket"
     llm.active_transport = "sse"
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = [str(m.text) for m in outcome.messages]
+    rows = _detail_rows(outcome)
 
-    assert "Model transports: sse, websocket." in text_messages
-    assert "Configured transport: websocket." in text_messages
-    assert "Active transport: sse (websocket fallback was used for this turn)." in text_messages
+    assert (
+        rows["Transport"]
+        == "sse  (websocket fallback; configured: websocket; available: sse, websocket)"
+    )
 
 
 @pytest.mark.asyncio
@@ -564,40 +571,45 @@ async def test_model_reasoning_includes_runtime_setting_details_when_available()
         service_tier_supported=True,
         service_tier_default="flex",
     )
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = [str(m.text) for m in outcome.messages]
+    rows = _detail_rows(outcome)
 
-    assert "Text verbosity: medium." in text_messages
-    assert "Service tier: flex." in text_messages
-    assert "Web search: enabled." in text_messages
-    assert "Web fetch: disabled." in text_messages
+    assert rows["Text verbosity"] == "medium"
+    assert rows["Service tier"] == "flex"
+    assert rows["Web search"] == "enabled"
+    assert rows["Web fetch"] == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_model_status_emits_single_message_without_reasoning_warning_when_unsupported() -> (
+    None
+):
+    llm = _StubLLM("gpt-4.1")
+    llm.reasoning_effort_spec = None
+    ctx = _ctx(llm)
+
+    outcome = await handle_model_status(ctx, agent_name="test")
+    assert len(outcome.messages) == 1
+    rows = _detail_rows(outcome)
+    assert rows["Provider"] == "responses"
+    assert rows["Selected model"] == "gpt-4.1"
+    assert "Reasoning" not in rows
 
 
 @pytest.mark.asyncio
 async def test_model_reasoning_shows_model_details_when_reasoning_unsupported() -> None:
     llm = _StubLLM("gpt-4.1")
     llm.reasoning_effort_spec = None
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = [str(m.text) for m in outcome.messages]
+    rows = _detail_rows(outcome)
+    text_messages = _texts(outcome)
 
-    assert "Provider: responses." in text_messages
-    assert "Selected model: gpt-4.1." in text_messages
+    assert rows["Provider"] == "responses"
+    assert rows["Selected model"] == "gpt-4.1"
     assert "Current model does not support reasoning effort configuration." in text_messages
 
 
@@ -614,21 +626,15 @@ async def test_model_reasoning_displays_sampling_overrides() -> None:
             "repetition_penalty": 1.0,
         },
     )
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = [str(m.text) for m in outcome.messages]
+    rows = _detail_rows(outcome)
 
-    assert (
-        "Sampling overrides: temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, "
-        "presence_penalty=0.0, repetition_penalty=1.0."
-    ) in text_messages
+    assert rows["Sampling"] == (
+        "temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, "
+        "presence_penalty=0.0, repetition_penalty=1.0"
+    )
 
 
 @pytest.mark.asyncio
@@ -642,53 +648,36 @@ async def test_model_reasoning_rounds_noisy_sampling_override_floats() -> None:
             "min_p": 0.05000000074505806,
         },
     )
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     outcome = await handle_model_reasoning(ctx, agent_name="test", value=None)
-    text_messages = [str(m.text) for m in outcome.messages]
+    rows = _detail_rows(outcome)
 
-    assert "Sampling overrides: temperature=0.8, top_p=0.95, top_k=40, min_p=0.05." in text_messages
+    assert rows["Sampling"] == "temperature=0.8, top_p=0.95, top_k=40, min_p=0.05"
 
 
 @pytest.mark.asyncio
 async def test_model_verbosity_shows_model_details_when_unsupported() -> None:
     llm = _StubLLM("o1")
     llm.text_verbosity_spec = None
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     outcome = await handle_model_verbosity(ctx, agent_name="test", value=None)
-    text_messages = [str(m.text) for m in outcome.messages]
+    rows = _detail_rows(outcome)
+    text_messages = _texts(outcome)
 
-    assert "Provider: responses." in text_messages
-    assert "Selected model: o1." in text_messages
+    assert rows["Provider"] == "responses"
+    assert rows["Selected model"] == "o1"
     assert "Current model does not support text verbosity configuration." in text_messages
 
 
 @pytest.mark.asyncio
 async def test_model_web_search_reports_when_unsupported() -> None:
     llm = _StubLLM("gpt-4.1", web_search_supported=False)
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     outcome = await handle_model_web_search(ctx, agent_name="test", value=None)
-    text_messages = [str(m.text) for m in outcome.messages]
+    text_messages = _texts(outcome)
 
     assert "Current model does not support web_search configuration." in text_messages
 
@@ -700,20 +689,14 @@ async def test_model_web_search_set_and_reset_to_default() -> None:
         web_search_supported=True,
         web_search_default=False,
     )
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     set_outcome = await handle_model_web_search(ctx, agent_name="test", value="on")
-    set_text = [str(m.text) for m in set_outcome.messages]
+    set_text = _texts(set_outcome)
     assert "Web search: set to enabled." in set_text
 
     reset_outcome = await handle_model_web_search(ctx, agent_name="test", value="default")
-    reset_text = [str(m.text) for m in reset_outcome.messages]
+    reset_text = _texts(reset_outcome)
     assert "Web search: set to default (disabled)." in reset_text
 
 
@@ -725,36 +708,24 @@ async def test_model_x_search_set_and_reset_to_default() -> None:
         x_search_supported=True,
         x_search_default=False,
     )
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     set_outcome = await handle_model_x_search(ctx, agent_name="test", value="on")
-    set_text = [str(m.text) for m in set_outcome.messages]
+    set_text = _texts(set_outcome)
     assert "X Search: set to enabled." in set_text
 
     reset_outcome = await handle_model_x_search(ctx, agent_name="test", value="default")
-    reset_text = [str(m.text) for m in reset_outcome.messages]
+    reset_text = _texts(reset_outcome)
     assert "X Search: set to default (disabled)." in reset_text
 
 
 @pytest.mark.asyncio
 async def test_model_fast_reports_when_unsupported() -> None:
     llm = _StubLLM("gpt-4.1", service_tier_supported=False)
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     outcome = await handle_model_fast(ctx, agent_name="test", value="status")
-    text_messages = [str(m.text) for m in outcome.messages]
+    text_messages = _texts(outcome)
 
     assert "Current model does not support service tier configuration." in text_messages
 
@@ -762,28 +733,22 @@ async def test_model_fast_reports_when_unsupported() -> None:
 @pytest.mark.asyncio
 async def test_model_fast_toggle_and_status() -> None:
     llm = _StubLLM("gpt-5", service_tier_supported=True)
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     toggle_outcome = await handle_model_fast(ctx, agent_name="test", value=None)
-    toggle_text = [str(m.text) for m in toggle_outcome.messages]
+    toggle_text = _texts(toggle_outcome)
     assert "Service tier: set to fast." in toggle_text
 
     status_outcome = await handle_model_fast(ctx, agent_name="test", value="status")
-    status_text = [str(m.text) for m in status_outcome.messages]
+    status_text = _texts(status_outcome)
     assert "Service tier: fast. Allowed values: on, off, flex, status." in status_text
 
     off_outcome = await handle_model_fast(ctx, agent_name="test", value="off")
-    off_text = [str(m.text) for m in off_outcome.messages]
+    off_text = _texts(off_outcome)
     assert "Service tier: set to default." in off_text
 
     flex_outcome = await handle_model_fast(ctx, agent_name="test", value="flex")
-    flex_text = [str(m.text) for m in flex_outcome.messages]
+    flex_text = _texts(flex_outcome)
     assert "Service tier: set to flex." in flex_text
 
 
@@ -795,20 +760,14 @@ async def test_model_fast_codexresponses_omits_flex_value() -> None:
         available_service_tiers=("fast",),
     )
     llm.provider = Provider.CODEX_RESPONSES
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     status_outcome = await handle_model_fast(ctx, agent_name="test", value="status")
-    status_text = [str(m.text) for m in status_outcome.messages]
+    status_text = _texts(status_outcome)
     assert "Service tier: default. Allowed values: on, off, status." in status_text
 
     flex_outcome = await handle_model_fast(ctx, agent_name="test", value="flex")
-    flex_text = [str(m.text) for m in flex_outcome.messages]
+    flex_text = _texts(flex_outcome)
     assert "Invalid service tier value 'flex'. Allowed values: on, off, status." in flex_text
 
 
@@ -820,40 +779,28 @@ async def test_model_fast_flex_only_model_uses_flex_for_toggle() -> None:
         available_service_tiers=("flex",),
     )
     llm.provider = Provider.GOOGLE
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     toggle_outcome = await handle_model_fast(ctx, agent_name="test", value=None)
-    toggle_text = [str(m.text) for m in toggle_outcome.messages]
+    toggle_text = _texts(toggle_outcome)
     assert "Service tier: set to flex." in toggle_text
 
     status_outcome = await handle_model_fast(ctx, agent_name="test", value="status")
-    status_text = [str(m.text) for m in status_outcome.messages]
+    status_text = _texts(status_outcome)
     assert "Service tier: flex. Allowed values: off, flex, status." in status_text
 
     on_outcome = await handle_model_fast(ctx, agent_name="test", value="on")
-    on_text = [str(m.text) for m in on_outcome.messages]
+    on_text = _texts(on_outcome)
     assert "Invalid service tier value 'on'. Allowed values: off, flex, status." in on_text
 
 
 @pytest.mark.asyncio
 async def test_model_fast_rejects_invalid_value() -> None:
     llm = _StubLLM("gpt-5", service_tier_supported=True)
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     outcome = await handle_model_fast(ctx, agent_name="test", value="maybe")
-    text_messages = [str(m.text) for m in outcome.messages]
+    text_messages = _texts(outcome)
 
     assert (
         "Invalid service tier value 'maybe'. Allowed values: on, off, flex, status."
@@ -868,16 +815,10 @@ async def test_model_web_fetch_set_when_supported() -> None:
         web_fetch_supported=True,
         web_fetch_default=False,
     )
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     outcome = await handle_model_web_fetch(ctx, agent_name="test", value="on")
-    text_messages = [str(m.text) for m in outcome.messages]
+    text_messages = _texts(outcome)
 
     assert "Web fetch: set to enabled." in text_messages
 
@@ -885,16 +826,10 @@ async def test_model_web_fetch_set_when_supported() -> None:
 @pytest.mark.asyncio
 async def test_model_web_search_rejects_invalid_value() -> None:
     llm = _StubLLM("gpt-5", web_search_supported=True)
-    provider = _StubAgentProvider(_StubAgent(llm, shell_limit=None))
-    ctx = CommandContext(
-        agent_provider=provider,
-        current_agent_name="test",
-        io=_StubIO(),
-        settings=Settings(),
-    )
+    ctx = _ctx(llm)
 
     outcome = await handle_model_web_search(ctx, agent_name="test", value="maybe")
-    text_messages = [str(m.text) for m in outcome.messages]
+    text_messages = _texts(outcome)
 
     assert "Invalid web_search value 'maybe'. Allowed values: on, off, default." in text_messages
 

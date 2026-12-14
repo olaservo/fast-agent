@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import time
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -8,8 +9,7 @@ from functools import partial
 from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
-from mcp import Tool
-from mcp_types import ContentBlock, TextContent
+from mcp_types import ContentBlock, TextContent, Tool
 from openai import APIError, AsyncOpenAI, AuthenticationError, DefaultAioHttpClient, Omit
 
 from fast_agent.config import NATIVE_COMPACTION_DEFAULT, ResponsesProviderSettingsBase
@@ -37,6 +37,7 @@ from fast_agent.llm.compaction_support import (
     provider_checkpoint_marker,
 )
 from fast_agent.llm.fastagent_llm import FastAgentLLM
+from fast_agent.llm.model_mime_support import RESPONSES_AUDIO_MIME_TYPES
 from fast_agent.llm.prompt_cache import (
     CODEX_OBSERVED_CACHE_TTL_SECONDS,
     OPENAI_MINIMUM_CACHE_TTL_SECONDS,
@@ -59,7 +60,9 @@ from fast_agent.llm.provider.openai._stream_capture import (
     stream_capture_filename as _stream_capture_filename,
 )
 from fast_agent.llm.provider.openai.provider_profiles import (
+    ProfiledOpenAIProvider,
     ResponsesProviderProfile,
+    resolve_openai_reasoning_effort,
     resolve_profile_base_url,
 )
 from fast_agent.llm.provider.openai.responses_cache import (
@@ -91,6 +94,7 @@ from fast_agent.llm.provider.openai.responses_websocket import (
     send_response_request,
     websocket_reuse_key,
 )
+from fast_agent.llm.provider.openai.runtime_context_window import is_custom_openai_base_url
 from fast_agent.llm.provider.openai.schema_sanitizer import (
     sanitize_tool_input_schema,
     should_strip_tool_schema_defaults,
@@ -109,7 +113,9 @@ from fast_agent.llm.provider.request_images import (
     request_bytes,
 )
 from fast_agent.llm.provider.streaming_timeouts import (
+    apply_extended_stream_idle_timeout,
     enter_stream_with_timeout,
+    resolve_extended_stream_start_timeout,
     with_stream_idle_timeout,
 )
 from fast_agent.llm.provider_types import Provider
@@ -290,6 +296,7 @@ def _safe_websocket_error_code(code: str | None) -> str | None:
 
 
 class ResponsesLLM(
+    ProfiledOpenAIProvider,
     OpenAIStructuredOutputMixin,
     ResponsesContentMixin,
     ResponsesFileMixin,
@@ -301,12 +308,6 @@ class ResponsesLLM(
 
     config_section: str | None = None
     provider_profile: ClassVar[ResponsesProviderProfile | None] = None
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        profile = cls.__dict__.get("provider_profile")
-        if profile is not None and profile.config_section is not None:
-            cls.config_section = profile.config_section
 
     NATIVE_COMPACTION_VENDOR: ClassVar[str] = "OpenAI"
     NATIVE_COMPACTION_REQUEST: ClassVar[str] = (
@@ -726,6 +727,23 @@ class ResponsesLLM(
     def _base_responses_url(self) -> str:
         return self._base_url() or DEFAULT_RESPONSES_BASE_URL
 
+    def _uses_extended_stream_timeouts(self) -> bool:
+        if self.provider != Provider.RESPONSES:
+            return False
+        effective_url = self._base_url() or (os.getenv("OPENAI_BASE_URL") or "").strip() or None
+        return is_custom_openai_base_url(effective_url)
+
+    def get_request_params(self, request_params: RequestParams | None = None) -> RequestParams:
+        resolved = super().get_request_params(request_params)
+        if self._uses_extended_stream_timeouts():
+            return apply_extended_stream_idle_timeout(resolved)
+        return resolved
+
+    def _stream_start_timeout(self, request_params: RequestParams) -> float | None:
+        if self._uses_extended_stream_timeouts():
+            return resolve_extended_stream_start_timeout(request_params)
+        return request_params.streaming_timeout
+
     def _build_websocket_headers(self) -> dict[str, str]:
         return build_ws_headers(api_key=self._api_key(), default_headers=self._default_headers())
 
@@ -866,18 +884,9 @@ class ResponsesLLM(
             pass
 
     def _resolve_reasoning_effort(self) -> str | None:
-        setting = self.reasoning_effort
-        default = self._default_reasoning_effort()
-        if setting is None:
-            return default
-        if setting.kind == "effort":
-            return str(setting.value)
-        if setting.kind == "toggle":
-            return None if setting.value is False else default
-        if setting.kind == "budget":
-            self.logger.warning("Ignoring budget reasoning setting for Responses models.")
-            return default
-        return default
+        return resolve_openai_reasoning_effort(
+            self, self.reasoning_effort, self._default_reasoning_effort(), "Responses"
+        )
 
     def _default_reasoning_effort(self) -> str:
         """The model's route-specific default effort (shown by /model), else ``medium``."""
@@ -971,11 +980,6 @@ class ResponsesLLM(
         settings = self._openai_settings()
         return settings.base_url if settings else None
 
-    def _default_provider_base_url(self) -> str | None:
-        import os
-
-        return os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1"
-
     def _provider_default_headers(self) -> dict[str, str] | None:
         settings = self._openai_settings()
         return getattr(settings, "default_headers", None) if settings else None
@@ -986,26 +990,9 @@ class ResponsesLLM(
         """Resolve request-scoped provider routing before constructing a client."""
 
     def _responses_client(self) -> AsyncOpenAI:
-        try:
-            from fast_agent.llm.provider.openai.llm_openai import build_async_openai_client
+        from fast_agent.llm.provider.openai.llm_openai import _build_provider_client
 
-            no_auth = self._uses_explicit_no_auth()
-            return build_async_openai_client(
-                api_key="" if no_auth else self._api_key(),
-                base_url=self._base_url(),
-                default_headers=self._default_headers(),
-                http_client=DefaultAioHttpClient(),
-                no_auth=no_auth,
-                isolate_ambient_headers=self._should_isolate_origin_headers(),
-                strip_authorization_headers=self._requires_serve_oauth_request_token(),
-                client_cls=AsyncOpenAI,
-            )
-        except AuthenticationError as e:
-            raise ProviderKeyError(
-                "Invalid OpenAI API key",
-                "The configured OpenAI API key was rejected.\n"
-                "Please check that your API key is valid and not expired.",
-            ) from e
+        return _build_provider_client(self, DefaultAioHttpClient, AsyncOpenAI)
 
     def _adjust_schema(self, input_schema: dict[str, Any], model_name: str) -> dict[str, Any]:
         result = (
@@ -1037,13 +1024,16 @@ class ResponsesLLM(
             return last_message
 
         cache_state = None
-        if self._manages_responses_cache(requested_model(req_params)):
+        model = requested_model(req_params)
+        if self._manages_responses_cache(model):
             input_items, cache_state, req_params = prepare_cached_request(
                 multipart_messages,
                 req_params,
                 key=self._responses_prompt_cache_key,
                 default_effort=self._resolve_reasoning_effort(),
-                convert=self._convert_message_to_items,
+                convert=partial(
+                    self._convert_message_to_items, native_audio=self._supports_native_audio(model)
+                ),
                 text_format=self._normalize_text_format(req_params.response_format)
                 if req_params.response_format
                 else None,
@@ -1086,6 +1076,18 @@ class ResponsesLLM(
             CompactionSupport.ON_DEMAND
             if self._native_compaction_enabled()
             else CompactionSupport.CLIENT
+        )
+
+    def _supports_native_audio(self, model: object = None) -> bool:
+        if self.provider not in {Provider.RESPONSES, Provider.CODEX_RESPONSES, Provider.COPILOT}:
+            return False
+        params = (
+            self._get_model_params(model)
+            if isinstance(model, str) and model != self.model_name
+            else self.resolved_model.model_params
+        )
+        return params is not None and any(
+            mime in params.tokenizes for mime in RESPONSES_AUDIO_MIME_TYPES
         )
 
     def _replays_native_compaction(self) -> bool:
@@ -1836,14 +1838,16 @@ class ResponsesLLM(
                 capture_filename = _stream_capture_filename(self.chat_turn())
                 _save_stream_request(capture_filename, arguments)
                 timeout = request_params.streaming_timeout
+                start_timeout = self._stream_start_timeout(request_params)
                 async with self._response_sse_stream(
                     client=client,
                     arguments=arguments,
-                    timeout_seconds=timeout,
+                    timeout_seconds=start_timeout,
                 ) as stream:
                     timed_stream = with_stream_idle_timeout(
                         stream,
                         idle_timeout_seconds=timeout,
+                        first_event_timeout_seconds=start_timeout,
                     )
                     try:
                         response, streamed_summary = await self._process_stream(
@@ -1884,8 +1888,10 @@ class ResponsesLLM(
         arguments: dict[str, Any],
         timeout_seconds: float | None = None,
     ):
+        from fast_agent.llm.provider.openai.llm_openai import _openai_streaming_timeout
+
         async with enter_stream_with_timeout(
-            client.responses.stream(**arguments),
+            client.responses.stream(**arguments, timeout=_openai_streaming_timeout()),
             timeout_seconds=timeout_seconds,
             timeout_message=f"Responses stream did not start within {timeout_seconds} seconds.",
         ) as stream:
