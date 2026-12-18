@@ -268,7 +268,8 @@ async def execute_tasks_tool(
             ]
             return _ok_result({"tasks": tasks_list})
 
-        task_id = _require_task_id(payload)
+        # A server task ID, as a typed PTC Task shows it, names the same entry as its handle.
+        task_id = manager.require_entry(_require_task_id(payload)).handle
         if action == "status":
             entry = await manager.refresh_task(task_id, interactive=True)
             if entry.is_terminal:

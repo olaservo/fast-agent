@@ -791,7 +791,7 @@ class McpTaskManager(WakeSource):
         )
 
     def require_entry(self, handle: str) -> TaskEntry:
-        entry = self._entries.get(handle)
+        entry = self.find_entry(handle)
         if entry is None:
             raise LookupError(f"No MCP task found with id '{handle}'.")
         return entry

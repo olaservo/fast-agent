@@ -206,6 +206,49 @@ async def test_tasks_tool_list_status_wait_wake_cancel_never_leaks_remote_id() -
 
 
 @pytest.mark.asyncio
+async def test_tasks_tool_accepts_the_server_task_id_and_acts_on_the_local_handle() -> None:
+    agg = _FakeTasksAggregator()
+    entry = agg.tasks.register_created(
+        server_name="jobs",
+        tool_name="run_job",
+        created=ModernCreateTaskResult(
+            resultType="task",
+            taskId="ns/job1.sig",
+            status="working",
+            createdAt="2026-11-29T00:00:00Z",
+            lastUpdatedAt="2026-11-29T00:00:00Z",
+            ttlMs=None,
+        ),
+    )
+    cancelled_handles: list[str] = []
+    cancel_task = agg.tasks.cancel_task
+
+    async def recording_cancel(handle: str, *, consume: bool = True):
+        cancelled_handles.append(handle)
+        return await cancel_task(handle, consume=consume)
+
+    agg.tasks.cancel_task = recording_cancel  # type: ignore[method-assign]
+    agg.next_get = CancelledTaskResult(
+        taskId="ns/job1.sig",
+        status="cancelled",
+        createdAt="2026-11-29T00:00:00Z",
+        lastUpdatedAt="2026-11-29T00:00:01Z",
+        ttlMs=None,
+    )
+    result = await execute_tasks_tool(agg, {"action": "cancel", "task_id": "ns/job1.sig"})
+    assert result.is_error is False
+    assert isinstance(result.content[0], TextContent)
+    payload = json.loads(result.content[0].text)
+    assert payload["task_id"] == entry.handle
+    assert payload["cancelled"] is True
+    assert cancelled_handles == [entry.handle]
+
+    unknown = await execute_tasks_tool(agg, {"action": "cancel", "task_id": "ns/other.sig"})
+    assert unknown.is_error is True
+    await agg.tasks.aclose()
+
+
+@pytest.mark.asyncio
 async def test_tasks_tool_redacts_playground_unknown_task_id() -> None:
     agg = _FakeTasksAggregator()
     secret_id = "tsk_playground_secret_42"
