@@ -67,6 +67,13 @@ from fast_agent.ptc.search import (
 from fast_agent.ptc.store import STORE_STUBS, SandboxStore
 from fast_agent.ptc.stubs import PtcFunction, build_functions, render_stubs, tool_ptc_options
 from fast_agent.ptc.syntax import describe_syntax_error
+from fast_agent.ptc.tasks import (
+    GET_TASK_FUNCTION_NAME,
+    TASK_STUBS,
+    TaskOrigin,
+    TaskRegistry,
+    get_task_argument,
+)
 from fast_agent.ptc.values import MediaStore, render_value, tool_result_to_value
 from fast_agent.ptc.vocabulary import (
     LEGACY_FUNCTIONS,
@@ -99,6 +106,7 @@ if TYPE_CHECKING:
     from pydantic_monty import AsyncMonty, AsyncMontySession
 
     from fast_agent.config import ProgrammaticToolCallingSettings
+    from fast_agent.mcp.tasks_manager import McpTaskManager
     from fast_agent.mcp.url_elicitation_required import URLElicitationRequiredDisplayPayload
     from fast_agent.ptc.files import SandboxFilesystem
 
@@ -331,6 +339,7 @@ class ProgrammaticToolRuntime:
         self._lock = asyncio.Lock()
         self._executions = 0
         self._media = MediaStore()
+        self._tasks = TaskRegistry()
 
     @property
     def functions(self) -> Mapping[str, PtcFunction]:
@@ -372,6 +381,7 @@ class ProgrammaticToolRuntime:
         unavailable_sources: Mapping[str, str] | None = None,
         events_sources: Collection[str] = (),
         skills_sources: Collection[str] = (),
+        task_sources: Collection[str] = (),
         routes: Mapping[str, ToolRoute] | None = None,
     ) -> list[Tool]:
         """Replace the agent's tools with the code tool, keeping configured direct tools.
@@ -379,8 +389,9 @@ class ProgrammaticToolRuntime:
         ``result_byte_limit`` is how much of a code tool result the model sees, for the
         shell output guidance and search results. ``sources`` overrides the source group of
         tools by listed name; ``unavailable_sources`` notes configured sources without
-        loaded functions; ``routes`` (the tools' origins by listed name) is kept with the
-        catalogue for dispatching its runs' calls.
+        loaded functions; ``task_sources`` are sources whose functions return a ``Task``;
+        ``routes`` (the tools' origins by listed name) is kept with the catalogue for
+        dispatching its runs' calls.
         """
         self._tool_format = tool_format
         names = {tool.name for tool in tools}
@@ -417,6 +428,7 @@ class ProgrammaticToolRuntime:
             unavailable_sources=unavailable_sources or {},
             events_sources=events_sources,
             skills_sources=skills_sources,
+            task_sources=frozenset(task_sources),
             routes=routes or {},
         )
         self._catalog_built = True
@@ -431,11 +443,14 @@ class ProgrammaticToolRuntime:
         unavailable_sources: Mapping[str, str],
         events_sources: Collection[str] = (),
         skills_sources: Collection[str] = (),
+        task_sources: frozenset[str] = frozenset(),
         routes: Mapping[str, ToolRoute],
     ) -> PtcCatalog:
         canonical = self.vocabulary == 1
         active_helpers = self._active_helpers()
         reserved = frozenset[str]().union(*(helper.names for helper in active_helpers))
+        if task_sources:
+            reserved |= {"Task", GET_TASK_FUNCTION_NAME}
         functions = build_functions(
             nested,
             profile_names=not canonical,
@@ -450,6 +465,13 @@ class ProgrammaticToolRuntime:
             )
             for name, function in functions.items()
         }
+        if task_sources:
+            functions = {
+                name: replace(function, task=True)
+                if not function.builtin and function_sources[name] in task_sources
+                else function
+                for name, function in functions.items()
+            }
         # Built-ins and functions the model can also call directly always stay upfront.
         extras = [
             name
@@ -480,7 +502,10 @@ class ProgrammaticToolRuntime:
             else frozenset()
         )
         excluded = deferred | late
-        stubs = render_stubs(functions) + "".join(helper.stubs for helper in active_helpers)
+        task_stubs = TASK_STUBS if any(function.task for function in functions.values()) else ""
+        stubs = render_stubs(functions, task_stubs=task_stubs) + "".join(
+            helper.stubs for helper in active_helpers
+        )
         if search_active:
             stubs += SEARCH_STUBS
         return PtcCatalog(
@@ -685,6 +710,7 @@ class ProgrammaticToolRuntime:
         catalog = self._catalog
         stubs = "\n\n".join(
             [
+                *([TASK_STUBS.rstrip()] if catalog.task_functions else []),
                 *(self._upfront_stub(function) for function in catalog.upfront),
                 *([SEARCH_STUBS.rstrip()] if catalog.search_active else []),
                 STORE_STUBS.rstrip(),
@@ -725,6 +751,7 @@ class ProgrammaticToolRuntime:
         parent_call_id: str | None = None,
         cwd: str | None = None,
         on_search: SearchObserver | None = None,
+        tasks: McpTaskManager | None = None,
     ) -> CallToolResult:
         """Run model code; nested call ids derive from ``parent_call_id`` when it is known.
 
@@ -732,7 +759,8 @@ class ProgrammaticToolRuntime:
         nested calls by a catalogue's ``routes`` passes the one it captured. ``cwd`` is the
         tools' working directory, against which sandbox code resolves relative file paths; it
         must be an absolute POSIX path. ``on_search`` observes ``search_tools`` calls, which
-        the runtime answers itself rather than dispatching.
+        the runtime answers itself rather than dispatching. ``tasks`` tracks the MCP tasks
+        that ``Task`` objects poll, cancel and wait on.
         """
         result = await self._execute(
             arguments,
@@ -741,6 +769,7 @@ class ProgrammaticToolRuntime:
             parent_call_id=parent_call_id,
             cwd=cwd,
             on_search=on_search,
+            tasks=tasks,
         )
         result.meta = {**(result.meta or {}), PTC_VOCABULARY_META: self.vocabulary}
         return result
@@ -754,6 +783,7 @@ class ProgrammaticToolRuntime:
         parent_call_id: str | None,
         cwd: str | None,
         on_search: SearchObserver | None,
+        tasks: McpTaskManager | None,
     ) -> CallToolResult:
         """Execute validated code and collect nested calls."""
         # Accept both input formats: history can contain calls made before a model switch.
@@ -791,10 +821,12 @@ class ProgrammaticToolRuntime:
 
             files = SandboxFilesystem(read=self._file_read, write=self._file_write)
             dispatches = calls.tasks
-            lookup: dict[str, Callable[..., Awaitable[Any]]] = {
-                name: self._host_function(function, calls)
+            lookup: dict[str, Callable[..., Any]] = {
+                name: self._host_function(function, calls, tasks)
                 for name, function in catalog.functions.items()
             }
+            if catalog.task_functions:
+                lookup[GET_TASK_FUNCTION_NAME] = self._get_task_function(tasks)
             if catalog.search_active:
                 lookup[SEARCH_FUNCTION_NAME] = _search_function(
                     catalog, calls, on_search, byte_limit=self._result_byte_limit
@@ -925,6 +957,7 @@ class ProgrammaticToolRuntime:
         """Forget what earlier runs of this conversation kept: stored values, media and names."""
         self._store.clear()
         self._media.clear()
+        self._tasks.clear()
         self._ledger.clear()
         self.reset_description_baseline()
         # The tools are unchanged; only names from earlier in the conversation are forgotten.
@@ -961,7 +994,7 @@ class ProgrammaticToolRuntime:
         return tool_ptc_options(tool).get("expose", "nested") in {"nested", "both"}
 
     def _host_function(
-        self, function: PtcFunction, calls: _NestedCalls
+        self, function: PtcFunction, calls: _NestedCalls, tasks: McpTaskManager | None
     ) -> Callable[..., Awaitable[Any]]:
         async def call(*args: Any, **kwargs: Any) -> Any:
             if args:
@@ -971,6 +1004,9 @@ class ProgrammaticToolRuntime:
                 function.bind_arguments(kwargs),
                 function_name=function.python_name,
             )
+            if function.task:
+                origin = TaskOrigin(function.python_name, unwrap_result=function.unwrap_result)
+                return self._tasks.from_result(result, origin, self._media, tasks).sandbox
             return tool_result_to_value(
                 result,
                 self._media,
@@ -979,6 +1015,13 @@ class ProgrammaticToolRuntime:
             )
 
         return call
+
+    def _get_task_function(self, tasks: McpTaskManager | None) -> Callable[..., Any]:
+        def get_task(*args: Any, **kwargs: Any) -> Any:
+            task_id = get_task_argument(args, kwargs)
+            return self._tasks.lookup(task_id, self._media, tasks).sandbox
+
+        return get_task
 
     async def _checkout(self, catalog: PtcCatalog) -> AsyncMontySession:
         """Check out a fresh sandbox for one run; nothing but the store carries between runs."""
@@ -1004,7 +1047,7 @@ class ProgrammaticToolRuntime:
         self,
         session: AsyncMontySession,
         code: str,
-        lookup: dict[str, Callable[..., Awaitable[Any]]],
+        lookup: dict[str, Callable[..., Any]],
         output: _PrintedOutput,
         files: SandboxFilesystem,
         cwd: str | None,

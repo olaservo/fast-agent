@@ -20,6 +20,7 @@ from fast_agent.constants import (
     BUILTIN_SUBAGENT_TOOL_NAME,
     DEFAULT_PTC_OUTPUT_BYTE_LIMIT,
     EVENTS_TOOL_NAME,
+    FAST_AGENT_PTC_TASK,
 )
 from fast_agent.context import Context
 from fast_agent.core.exceptions import AgentConfigError
@@ -29,7 +30,12 @@ from fast_agent.llm.model_database import ModelParameters
 from fast_agent.llm.resolved_model import ResolvedModelSpec
 from fast_agent.mcp.common import get_server_name, is_namespaced_name
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
-from fast_agent.mcp.tasks_manager import use_mcp_task_call_mode, use_tasks_declaration
+from fast_agent.mcp.tasks_manager import (
+    McpTaskManager,
+    capture_created_tasks,
+    use_mcp_task_call_mode,
+    use_tasks_declaration,
+)
 from fast_agent.mcp.tool_execution_handler import ToolExecutionHandler
 from fast_agent.mcp.tool_result_spool import store_tool_result
 from fast_agent.ptc import PTC_TOOL_NAME, ProgrammaticToolRuntime
@@ -139,6 +145,7 @@ class McpPtcCoordinator:
         working_directory_provider: Callable[[], str] | None = None,
         display_provider: Callable[[], ConsoleDisplay] | None = None,
         tool_handler_lookup: ToolHandlerLookup | None = None,
+        task_manager_provider: Callable[[], McpTaskManager | None] | None = None,
     ) -> None:
         self._name = name
         self._config = config
@@ -166,6 +173,7 @@ class McpPtcCoordinator:
             display_provider if display_provider is not None else self.default_display
         )
         self._tool_handler_lookup = tool_handler_lookup
+        self._task_manager_provider = task_manager_provider
         self._fallback_display: ConsoleDisplay | None = None
 
         # Decided at session start (LLM attachment or environment binding), then fixed.
@@ -186,6 +194,12 @@ class McpPtcCoordinator:
     @staticmethod
     def _local_environment_supported() -> bool:
         return True
+
+    def _nested_tasks(self) -> str:
+        """The ``ptc.nested_tasks`` setting: how calls from code treat MCP tasks."""
+        if self._context is None or self._context.config is None:
+            return "wait"
+        return self._context.config.ptc.nested_tasks
 
     def default_working_directory(self) -> str:
         return str((self._config.cwd or Path.cwd()).resolve())
@@ -679,6 +693,9 @@ class McpPtcCoordinator:
             unavailable_sources=self.unavailable_sources(mcp_tools, aggregator=aggregator),
             events_sources=events_sources,
             skills_sources=skills_sources,
+            task_sources=(
+                aggregator.tasks_capable_servers() if self._nested_tasks() == "typed" else ()
+            ),
             routes=routes,
             file_read=shell_runtime_enabled or READ_TEXT_FILE_TOOL_NAME in filesystem_tools,
             file_write=shell_runtime_enabled or WRITE_TEXT_FILE_TOOL_NAME in filesystem_tools,
@@ -830,13 +847,28 @@ class McpPtcCoordinator:
         display = self._display_provider()
         transcript = display.ptc_tool_display(self._name)
 
-        nested_tasks = (
-            self._context.config.ptc.nested_tasks
-            if self._context is not None and self._context.config is not None
-            else "wait"
+        nested_tasks = self._nested_tasks()
+        task_manager = (
+            self._task_manager_provider()
+            if nested_tasks == "typed" and self._task_manager_provider is not None
+            else None
         )
 
         async def dispatch(
+            nested_name: str, nested_arguments: dict[str, Any], call_id: str
+        ) -> CallToolResult:
+            if nested_tasks != "typed":
+                return await dispatch_call(nested_name, nested_arguments, call_id)
+            # The sandbox's Task reaches the created task through its local handle.
+            with capture_created_tasks() as created:
+                result = await dispatch_call(nested_name, nested_arguments, call_id)
+            if not created:
+                return result
+            # A task that finished in the foreground returns its entry's own result object.
+            meta = {**(result.meta or {}), FAST_AGENT_PTC_TASK: created[-1].handle}
+            return result.model_copy(update={"meta": meta})
+
+        async def dispatch_call(
             nested_name: str, nested_arguments: dict[str, Any], call_id: str
         ) -> CallToolResult:
             route = catalog.routes.get(nested_name)
@@ -844,7 +876,9 @@ class McpPtcCoordinator:
             with (
                 acp_tool_call_context(parent_tool_call_id=acp_call_id),
                 use_mcp_task_call_mode(
-                    "detach_on_timeout" if nested_tasks == "detach" else "wait_until_terminal"
+                    "detach_on_timeout"
+                    if nested_tasks in ("detach", "typed")
+                    else "wait_until_terminal"
                 ),
                 use_tasks_declaration(nested_tasks != "off"),
             ):
@@ -938,6 +972,7 @@ class McpPtcCoordinator:
                 parent_call_id=tool_use_id,
                 cwd=self._working_directory_provider(),
                 on_search=on_search,
+                tasks=task_manager,
             )
         finally:
             if transcript is not None:

@@ -299,6 +299,7 @@ class McpAgent(ABC, ToolAgent):
             working_directory_provider=lambda: self._shell.effective_working_directory(),
             display_provider=lambda: self.display,
             tool_handler_lookup=self.tool_handler_for,
+            task_manager_provider=lambda: self._aggregator.tasks,
         )
         self._update_skill_data(manifests)
         self.skill_registry = self._resolve_skill_registry(context)

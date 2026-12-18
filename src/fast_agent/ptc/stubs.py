@@ -138,6 +138,8 @@ class PtcFunction:
     """FastMCP wrapped a non-object return as structured ``{"result": value}``."""
     typed_dicts: tuple[PtcTypedDict, ...] = ()
     """Definitions the type checker's stub needs, inner objects first."""
+    task: bool = False
+    """Calls return a ``Task`` of the result (``ptc.nested_tasks: typed``)."""
 
     def bind_arguments(self, kwargs: Mapping[str, Any]) -> dict[str, Any]:
         """Map supplied keywords to schema names, preserving explicit null values."""
@@ -169,6 +171,8 @@ class PtcFunction:
         if parameters and not parameters.startswith("**"):
             parameters = f"*, {parameters}"
         returns = "Any" if type_check and self.returns == UNSTRUCTURED_RETURNS else self.returns
+        if self.task:
+            returns = f"Task[{returns}]"
         return f"{self.python_name}({parameters}) -> {returns}"
 
     def example_call(self) -> str:
@@ -206,7 +210,8 @@ class PtcFunction:
             ]
             parts.append("Args:\n" + "\n".join(arg_lines))
         if self.returns_shape:
-            parts.append(f"Returns: {self.returns_shape}")
+            label = "Returns: Task; its wait() gives" if self.task else "Returns:"
+            parts.append(f"{label} {self.returns_shape}")
         return "\n\n".join(parts)
 
 
@@ -273,15 +278,19 @@ def build_functions(
     return functions
 
 
-def render_stubs(functions: Mapping[str, PtcFunction]) -> str:
-    """Render the type checker's stubs for ``functions`` and the runtime's helpers."""
+def render_stubs(functions: Mapping[str, PtcFunction], *, task_stubs: str = "") -> str:
+    """Render the type checker's stubs for ``functions`` and the runtime's helpers.
+
+    ``task_stubs`` defines ``Task`` when some functions return one.
+    """
     body = "\n\n\n".join(
         "\n".join(
             [*(typed.source for typed in function.typed_dicts), function.stub(type_check=True)]
         )
         for function in functions.values()
     )
-    return f"from typing import Any, Literal, Required, TypedDict\n\n{STORE_STUBS}\n\n{body}\n"
+    header = f"from typing import Any, Literal, Required, TypedDict\n\n{STORE_STUBS}\n\n"
+    return f"{header}{task_stubs}\n\n{body}\n" if task_stubs else f"{header}{body}\n"
 
 
 def _build_function(tool: Tool, python_name: str, typed_dict_names: set[str]) -> PtcFunction:

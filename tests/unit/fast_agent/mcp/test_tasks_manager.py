@@ -47,6 +47,7 @@ from fast_agent.mcp.tasks_manager import (
     _clamp_poll_interval_seconds,
     _is_ttl_expired,
     build_detached_tool_result,
+    capture_created_tasks,
     use_interactive_task_detach,
     use_mcp_task_call_mode,
 )
@@ -646,6 +647,47 @@ async def test_post_create_poll_error_never_escapes_as_raw_mcp_error() -> None:
                 await ext._resolve_task(_created("tsk_secret_auth_2"), cast("Any", _FakeClaimCtx()))
         assert not isinstance(poll_exc.value, MCPError)
         assert "tsk_secret_auth_2" not in str(poll_exc.value)
+    finally:
+        await manager.aclose()
+
+
+@pytest.mark.asyncio
+async def test_capture_created_tasks_records_the_entry_a_tool_call_creates() -> None:
+    class _FailingGetSession:
+        async def send_request(self, request: Any, adapter: Any) -> Any:
+            del request, adapter
+            raise MCPError(-32001, "unavailable")
+
+    class _FakeClaimCtx:
+        session = _FailingGetSession()
+        tool_name = "long_tool"
+
+    class _FakeAgg:
+        def __init__(self, mgr: McpTaskManager) -> None:
+            self.tasks = mgr
+
+        def holds_persistent_connection(self, server_name: str) -> bool:
+            del server_name
+            return True
+
+    from typing import cast
+
+    manager = McpTaskManager(_FakeTaskRequests(), jitter=lambda: 0.0)
+    fake_agg = _FakeAgg(manager)
+    ext = TasksClientExtension(
+        MCPClientCallbackRuntime(
+            server_name="srv", server_config=None, aggregator=cast("Any", fake_agg)
+        )
+    )
+    try:
+        with use_interactive_task_detach(fake_agg), capture_created_tasks() as created:
+            with pytest.raises(McpTaskDetached) as exc_info:
+                await ext._resolve_task(_created("ns/job.sig"), cast("Any", _FakeClaimCtx()))
+        entry = exc_info.value.entry
+        assert created == [entry]
+        assert manager.find_entry("ns/job.sig") is entry
+        assert manager.find_entry(entry.handle) is entry
+        assert manager.find_entry("ns/other.sig") is None
     finally:
         await manager.aclose()
 

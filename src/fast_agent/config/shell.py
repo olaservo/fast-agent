@@ -429,9 +429,11 @@ class ProgrammaticToolCallingSettings(BaseModel):
     `direct`/`both` exposure (e.g. the shell and process tools). `["*"]` makes every tool
     code-only. `direct_tools` wins when both match."""
 
-    nested_tasks: Literal["wait", "detach", "off"] = "wait"
+    nested_tasks: Literal["wait", "detach", "typed", "off"] = "wait"
     """How a call from code treats MCP tasks. `wait` blocks until the task ends, `detach`
-    returns the detached-task result, `off` sends the call without declaring the tasks extension."""
+    returns the detached-task result, `typed` detaches like `detach` and returns a `Task` object
+    for every call to a server that declares the tasks extension, `off` sends the call without
+    declaring the tasks extension."""
 
     tool_format: Literal["auto", "json", "freeform"] = "auto"
     """How the code tool receives source: `json` sends a `{"code": ...}` function argument;

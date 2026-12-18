@@ -106,6 +106,22 @@ _mcp_task_progress_callback: ContextVar[TaskProgressCallback | None] = ContextVa
 )
 
 
+_created_tasks: ContextVar[list[TaskEntry] | None] = ContextVar(
+    "fast_agent_created_tasks", default=None
+)
+
+
+@contextmanager
+def capture_created_tasks() -> Generator[list[TaskEntry]]:
+    """Collect the entries of MCP tasks created by tool calls made in this context."""
+    created: list[TaskEntry] = []
+    token = _created_tasks.set(created)
+    try:
+        yield created
+    finally:
+        _created_tasks.reset(token)
+
+
 @contextmanager
 def use_interactive_task_detach(aggregator: object | None) -> Generator[None]:
     """Opt ``aggregator`` into detaching long-running MCP tasks during an interactive turn."""
@@ -764,6 +780,15 @@ class McpTaskManager(WakeSource):
             if item.handle == handle:
                 return item
         return None
+
+    def find_entry(self, task_id: str) -> TaskEntry | None:
+        """Return the tracked entry with this local handle or server ``remote_task_id``."""
+        entry = self._entries.get(task_id)
+        if entry is not None:
+            return entry
+        return next(
+            (entry for entry in self._entries.values() if entry.remote_task_id == task_id), None
+        )
 
     def require_entry(self, handle: str) -> TaskEntry:
         entry = self._entries.get(handle)
@@ -1883,6 +1908,8 @@ class TasksClientExtension(ClientExtension):
             created=created,
             wake=True,
         )
+        if (created_tasks := _created_tasks.get()) is not None:
+            created_tasks.append(entry)
         can_detach = (
             aggregator is not None
             and mcp_task_call_mode.get() == "detach_on_timeout"

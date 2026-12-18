@@ -294,6 +294,11 @@ class PtcCatalog:
         return None
 
     @cached_property
+    def task_functions(self) -> bool:
+        """Whether some functions return a ``Task`` (``ptc.nested_tasks: typed``)."""
+        return any(function.task for function in self.functions.values())
+
+    @cached_property
     def mention_names(self) -> frozenset[str]:
         """Names accepted by ``^tool:``, computed on first use of this snapshot."""
         return frozenset(self.functions) | (self.tools.keys() - self.retired)
