@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import os
+from weakref import WeakKeyDictionary
 
 from fastmcp.tools import ToolResult
 from mcp_types import (
@@ -31,6 +33,11 @@ SLASH_COMMAND_TOOL_NAME = "slash_command"
 GET_RESOURCE_TOOL_NAME = "get_resource"
 HARNESS_TOOL_NAMES = frozenset({SLASH_COMMAND_TOOL_NAME, GET_RESOURCE_TOOL_NAME})
 RESOURCE_PAGE_CHARS = 4000
+# Experiment only: unset keeps paging arguments on get_resource. A name such as "less" or
+# "read_result" saves long results and adds one tool with that name to read on with.
+READER_TOOL_NAME = os.environ.get("FAST_AGENT_READER_TOOL") or None
+if READER_TOOL_NAME:
+    HARNESS_TOOL_NAMES |= {READER_TOOL_NAME}
 HARNESS_TOOL_METADATA = {
     "fast_agent": {
         "builtin": "harness",
@@ -49,6 +56,8 @@ _HARNESS_METADATA = {
     SLASH_COMMAND_TOOL_NAME: _SLASH_COMMAND_METADATA,
     GET_RESOURCE_TOOL_NAME: HARNESS_TOOL_METADATA,
 }
+if READER_TOOL_NAME:
+    _HARNESS_METADATA[READER_TOOL_NAME] = HARNESS_TOOL_METADATA
 
 
 def _is_harness_tool(agent: ToolAgent, name: str) -> bool:
@@ -121,22 +130,33 @@ async def _read_resource(
     return _resource_content(result)
 
 
-def _page_text(text: str, line: int | None, limit: int | None) -> tuple[str, bool]:
-    """Return whole lines from ``line``, and whether lines remain after them.
+def _page_lines(text: str) -> list[str]:
+    """Split text into lines, wrapping any line longer than a page."""
+    lines: list[str] = []
+    for line in text.split("\n"):
+        if len(line) < RESOURCE_PAGE_CHARS:
+            lines.append(line)
+        else:
+            lines.extend(line[i : i + 1000] for i in range(0, len(line), 1000))
+    return lines
 
-    Without ``limit`` the page stops before RESOURCE_PAGE_CHARS, keeping at least one line.
-    """
-    lines = text.split("\n")
+
+def _page_text(
+    text: str, line: int | None, limit: int | None, handle: str | None = None
+) -> tuple[str, bool]:
+    """Return lines from ``line`` within RESOURCE_PAGE_CHARS, and whether lines remain."""
+    lines = _page_lines(text)
     start = max(line or 1, 1)
+    kind = "Result" if handle else "Resource"
     if start > len(lines):
-        return f"[Resource has {len(lines)} lines; line={start} is past the end.]", False
+        return f"[{kind} has {len(lines)} lines; line={start} is past the end.]", False
     window = lines[start - 1 :]
     if limit is not None:
         window = window[: max(limit, 1)]
     kept: list[str] = []
     used = 0
     for item in window:
-        if limit is None and kept and used + len(item) + 1 > RESOURCE_PAGE_CHARS:
+        if kept and used + len(item) + 1 > RESOURCE_PAGE_CHARS:
             break
         kept.append(item)
         used += len(item) + 1
@@ -144,14 +164,30 @@ def _page_text(text: str, line: int | None, limit: int | None) -> tuple[str, boo
     if start == 1 and end == len(lines):
         return text, False
     more = end < len(lines)
+    if handle:
+        go_on = f'Continue with {READER_TOOL_NAME}(handle="{handle}", line={end + 1})'
+    else:
+        go_on = f"Continue with line={end + 1}"
     notice = (
-        f"[Resource truncated: showing lines {start}-{end} of {len(lines)} "
-        f"({used} of {len(text)} characters). Continue with line={end + 1}, "
-        "or pass line and limit for a range.]"
+        f"[{kind} truncated: showing lines {start}-{end} of {len(lines)} "
+        f"({used} of {len(text)} characters). {go_on}, or pass line and limit for a range.]"
         if more
-        else f"[Showing lines {start}-{end} of {len(lines)}: end of resource.]"
+        else f"[Showing lines {start}-{end} of {len(lines)}: end of {kind.lower()}.]"
     )
     return "\n".join(kept) + "\n" + notice, more
+
+
+_SAVED_RESULTS: WeakKeyDictionary[ToolAgent, dict[str, str]] = WeakKeyDictionary()
+
+
+def save_and_page(agent: ToolAgent, text: str) -> str:
+    """Save a long result and return its first page, with the handle to read on with."""
+    if len(text) <= RESOURCE_PAGE_CHARS:
+        return text
+    saved = _SAVED_RESULTS.setdefault(agent, {})
+    handle = f"r{len(saved) + 1}"
+    saved[handle] = text
+    return _page_text(text, None, None, handle)[0]
 
 
 async def _paged_resource(
@@ -167,7 +203,11 @@ async def _paged_resource(
     page, more = _page_text(text, line, limit)
     if more and line is None and (store := agent.transient_artifact_store()) is not None:
         whole = CallToolResult(content=[text_content(text)])
-        if notice := await spool_tool_result(store, whole, tool_name=GET_RESOURCE_TOOL_NAME):
+        try:
+            notice = await spool_tool_result(store, whole, tool_name=GET_RESOURCE_TOOL_NAME)
+        except Exception:  # a failed save must not lose the page
+            notice = None
+        if notice:
             page = f"{page}\n{notice}"
     return [text_content(page), *content[1:]]
 
@@ -226,6 +266,31 @@ def set_harness_tools(agent: object, enabled: bool | None = None) -> bool:
             content = await _paged_resource(agent, content, line, limit)
         return ToolResult(content=content)
 
+    async def get_resource_saved(uri: str, server_name: str | None = None) -> ToolResult:
+        content = await _read_resource(agent, uri, server_name)
+        text = get_text(content[0]) if content else None
+        if text is not None and not uri.startswith("internal://"):
+            content = [text_content(save_and_page(agent, text)), *content[1:]]
+        return ToolResult(content=content)
+
+    async def read_saved(handle: str, line: int = 1, limit: int | None = None) -> str:
+        saved = _SAVED_RESULTS.get(agent, {})
+        if handle not in saved:
+            raise ValueError(f"No saved result {handle!r}. Saved: {', '.join(saved) or 'none'}.")
+        return _page_text(saved[handle], line, limit, handle)[0]
+
+    if READER_TOOL_NAME and not _is_harness_tool(agent, READER_TOOL_NAME):
+        agent.add_tool(
+            build_default_function_tool(
+                read_saved,
+                name=READER_TOOL_NAME,
+                description=(
+                    "Read on in a result that was too long to show at once. Pass the `handle` "
+                    "from its notice, `line` (1-based) and optionally `limit`."
+                ),
+                metadata=HARNESS_TOOL_METADATA,
+            )
+        )
     if not _is_harness_tool(agent, SLASH_COMMAND_TOOL_NAME):
         agent.add_tool(
             build_default_function_tool(
@@ -243,12 +308,17 @@ def set_harness_tools(agent: object, enabled: bool | None = None) -> bool:
     if not _is_harness_tool(agent, GET_RESOURCE_TOOL_NAME):
         agent.add_tool(
             build_default_function_tool(
-                get_resource,
+                get_resource_saved if READER_TOOL_NAME else get_resource,
                 name=GET_RESOURCE_TOOL_NAME,
                 description=(
                     "Read a bundled `internal://` resource or an attached MCP resource by URI. "
                     "Image resources are returned as images. Long MCP resource text is returned "
-                    "a page at a time: pass `line` (1-based) and optionally `limit` to read on."
+                    + (
+                        "a page at a time."
+                        if READER_TOOL_NAME
+                        else "a page at a time: pass `line` (1-based) and optionally `limit` "
+                        "to read on."
+                    )
                 ),
                 metadata=HARNESS_TOOL_METADATA,
             )

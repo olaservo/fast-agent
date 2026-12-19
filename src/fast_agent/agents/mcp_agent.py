@@ -2026,6 +2026,7 @@ class McpAgent(ABC, ToolAgent):
                 if self._is_runtime_read_text_file_call(call)
                 else None
             )
+            paged = paged or self._saved_first_page(call, result, byte_limit)
             result = paged or await bound_tool_result_for_llm(
                 result,
                 byte_limit=byte_limit,
@@ -2047,6 +2048,22 @@ class McpAgent(ABC, ToolAgent):
             and is_read_text_file_tool_name(call.tool_name)
             and self._shell.is_filesystem_runtime_tool(call.tool_name)
         )
+
+    def _saved_first_page(
+        self, call: PlannedMcpToolCall, result: CallToolResult, byte_limit: int
+    ) -> CallToolResult | None:
+        """Experiment only: save an oversized text result and return its first page."""
+        from fast_agent.core.harness_tools import READER_TOOL_NAME, save_and_page
+        from fast_agent.mcp.helpers.content_helpers import get_text
+
+        if not READER_TOOL_NAME or result.is_error or self._is_ptc_tool_call(call):
+            return None
+        text = "\n".join(t for block in result.content if (t := get_text(block)) is not None)
+        if len(text.encode("utf-8")) <= byte_limit:
+            return None
+        rest = [block for block in result.content if get_text(block) is None]
+        page = TextContent(type="text", text=save_and_page(self, text))
+        return result.model_copy(update={"content": [page, *rest], "structured_content": None})
 
     async def _retain_full_tool_result(
         self,
