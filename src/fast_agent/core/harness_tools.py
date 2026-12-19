@@ -38,6 +38,8 @@ RESOURCE_PAGE_CHARS = 4000
 READER_TOOL_NAME = os.environ.get("FAST_AGENT_READER_TOOL") or None
 if READER_TOOL_NAME:
     HARNESS_TOOL_NAMES |= {READER_TOOL_NAME}
+# This name takes a path and first and last lines, like the code sandbox helper it is named after.
+SLICE_FILE = "slice_file"
 HARNESS_TOOL_METADATA = {
     "fast_agent": {
         "builtin": "harness",
@@ -164,13 +166,17 @@ def _page_text(
     if start == 1 and end == len(lines):
         return text, False
     more = end < len(lines)
-    if handle:
+    span = "line and limit"
+    if handle and READER_TOOL_NAME == SLICE_FILE:
+        go_on = f'Continue with {READER_TOOL_NAME}(path="{handle}", start={end + 1})'
+        span = "start and end"
+    elif handle:
         go_on = f'Continue with {READER_TOOL_NAME}(handle="{handle}", line={end + 1})'
     else:
         go_on = f"Continue with line={end + 1}"
     notice = (
         f"[{kind} truncated: showing lines {start}-{end} of {len(lines)} "
-        f"({used} of {len(text)} characters). {go_on}, or pass line and limit for a range.]"
+        f"({used} of {len(text)} characters). {go_on}, or pass {span} for a range.]"
         if more
         else f"[Showing lines {start}-{end} of {len(lines)}: end of {kind.lower()}.]"
     )
@@ -186,6 +192,8 @@ def save_and_page(agent: ToolAgent, text: str) -> str:
         return text
     saved = _SAVED_RESULTS.setdefault(agent, {})
     handle = f"r{len(saved) + 1}"
+    if READER_TOOL_NAME == SLICE_FILE:
+        handle = f"results/{handle}.txt"
     saved[handle] = text
     return _page_text(text, None, None, handle)[0]
 
@@ -279,14 +287,22 @@ def set_harness_tools(agent: object, enabled: bool | None = None) -> bool:
             raise ValueError(f"No saved result {handle!r}. Saved: {', '.join(saved) or 'none'}.")
         return _page_text(saved[handle], line, limit, handle)[0]
 
+    async def slice_saved(path: str, start: int = 1, end: int | None = None) -> str:
+        return await read_saved(path, start, None if end is None else end - max(start, 1) + 1)
+
     if READER_TOOL_NAME and not _is_harness_tool(agent, READER_TOOL_NAME):
+        sliced = READER_TOOL_NAME == SLICE_FILE
         agent.add_tool(
             build_default_function_tool(
-                read_saved,
+                slice_saved if sliced else read_saved,
                 name=READER_TOOL_NAME,
                 description=(
-                    "Read on in a result that was too long to show at once. Pass the `handle` "
-                    "from its notice, `line` (1-based) and optionally `limit`."
+                    "Read on in a result that was too long to show at once. Pass the "
+                    + (
+                        "`path` from its notice, `start` (1-based) and optionally `end`."
+                        if sliced
+                        else "`handle` from its notice, `line` (1-based) and optionally `limit`."
+                    )
                 ),
                 metadata=HARNESS_TOOL_METADATA,
             )
