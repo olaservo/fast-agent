@@ -1,6 +1,6 @@
 {
   "schema": "fast-agent.pricing/v1",
-  "catalog_version": "2026-12-12.1",
+  "catalog_version": "2026-12-21.2",
   "currency": "USD",
   "unit": "usd_per_million_tokens",
   "rules": [
@@ -244,6 +244,74 @@
         "input": "4.00",
         "cache_read": "0.20",
         "output": "20.00"
+      }
+    },
+    {
+      "id": "gemini-helium-standard",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-helium",
+            "gemini-4-helium"
+          ]
+        },
+        "providers": [
+          "google",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard"
+        ]
+      },
+      "rates": {
+        "input": "1.50",
+        "cache_read": "0.075",
+        "output": "7.50"
+      }
+    },
+    {
+      "id": "gemini-helium-batch",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-helium",
+            "gemini-4-helium"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "batch",
+          "flex"
+        ]
+      },
+      "rates": {
+        "input": "0.75",
+        "cache_read": "0.0375",
+        "output": "3.75"
+      }
+    },
+    {
+      "id": "gemini-helium-priority",
+      "match": {
+        "model": {
+          "values": [
+            "gemini-helium",
+            "gemini-4-helium"
+          ]
+        },
+        "providers": [
+          "google"
+        ],
+        "service_tiers": [
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "2.70",
+        "cache_read": "0.135",
+        "output": "13.50"
       }
     },
     {
@@ -2780,6 +2848,61 @@
       }
     },
     {
+      "id": "claude-opus-5-6-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-opus-5-6",
+            "claude-opus-5.6"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard",
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "4.00",
+        "cache_read": "0.20",
+        "cache_write": "5.00",
+        "cache_write_1h": "8.00",
+        "output": "20.00"
+      }
+    },
+    {
+      "id": "claude-opus-5-6-batch",
+      "match": {
+        "model": {
+          "values": [
+            "claude-opus-5-6"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "cache_write": "2.50",
+        "cache_write_1h": "4.00",
+        "output": "10.00"
+      }
+    },
+    {
       "id": "claude-opus-5-5-standard",
       "match": {
         "model": {
@@ -2892,6 +3015,61 @@
         "cache_write": "12.50",
         "cache_write_1h": "20.00",
         "output": "50.00"
+      }
+    },
+    {
+      "id": "claude-sonnet-5-6-standard",
+      "match": {
+        "model": {
+          "values": [
+            "claude-sonnet-5-6",
+            "claude-sonnet-5.6"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic",
+          "copilot"
+        ],
+        "service_tiers": [
+          "standard",
+          "priority"
+        ]
+      },
+      "rates": {
+        "input": "2.00",
+        "cache_read": "0.10",
+        "cache_write": "2.50",
+        "cache_write_1h": "4.00",
+        "output": "10.00"
+      }
+    },
+    {
+      "id": "claude-sonnet-5-6-batch",
+      "match": {
+        "model": {
+          "values": [
+            "claude-sonnet-5-6"
+          ],
+          "strip_prefixes": [
+            "anthropic."
+          ]
+        },
+        "providers": [
+          "anthropic"
+        ],
+        "service_tiers": [
+          "batch"
+        ]
+      },
+      "rates": {
+        "input": "1.00",
+        "cache_read": "0.05",
+        "cache_write": "1.25",
+        "cache_write_1h": "2.00",
+        "output": "5.00"
       }
     },
     {
@@ -4291,7 +4469,51 @@
       "rates": {
         "input": "0.15",
         "output": "0.60",
-        "cache_read": "0.15"
+        "cache_read": "0.003"
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-hf-fireworks-ai",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-ai/deepseek-v4.1-flash-1214"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "fireworks-ai"
+        ]
+      },
+      "rates": {
+        "input": "0.075",
+        "output": "0.30",
+        "cache_read": "0.0015"
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-hf-coreweave",
+      "match": {
+        "model": {
+          "values": [
+            "deepseek-ai/deepseek-v4.1-flash-1214"
+          ],
+          "strip_after": ":"
+        },
+        "providers": [
+          "hf"
+        ],
+        "upstream_providers": [
+          "coreweave"
+        ]
+      },
+      "rates": {
+        "input": "0.15",
+        "output": "0.60",
+        "cache_read": "0.003"
       }
     },
     {

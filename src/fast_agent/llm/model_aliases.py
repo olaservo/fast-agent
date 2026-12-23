@@ -42,22 +42,26 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "codexplan54": "codexresponses.gpt-5.4?reasoning=high",
     "codexplan53": "codexresponses.gpt-5.3-codex?reasoning=medium",
     "codexspark": "codexresponses.gpt-5.3-codex-spark",
-    "sonnet": "claude-sonnet-5-5",
+    "sonnet": "claude-sonnet-5-6",
+    "sonnet56": "claude-sonnet-5-6",
     "sonnet55": "claude-sonnet-5-5",
-    "copilot.sonnet": "copilot.claude-sonnet-5.5",
+    "copilot.sonnet": "copilot.claude-sonnet-5.6",
+    "copilot.sonnet56": "copilot.claude-sonnet-5.6",
     "copilot.sonnet55": "copilot.claude-sonnet-5.5",
     "sonnet5": "claude-sonnet-5",
     "sonnet4": "claude-sonnet-4-6",
     "sonnet46": "claude-sonnet-4-6",
-    "claude": "claude-sonnet-5-5",
+    "claude": "claude-sonnet-5-6",
     "haiku": "claude-haiku-5-5",
     "haiku55": "claude-haiku-5-5",
     "copilot.haiku": "copilot.claude-haiku-5.5",
     "copilot.haiku55": "copilot.claude-haiku-5.5",
     "haiku45": "claude-haiku-4-5",
-    "opus": "claude-opus-5-5",
+    "opus": "claude-opus-5-6",
+    "opus56": "claude-opus-5-6",
     "opus55": "claude-opus-5-5",
     "copilot.opus": "copilot.claude-opus-5.5",
+    "copilot.opus56": "copilot.claude-opus-5.6",
     "copilot.opus55": "copilot.claude-opus-5.5",
     "opus4": "claude-opus-4-8",
     "opus5": "claude-opus-5",
@@ -76,11 +80,20 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "DeepSeek-V4.1-Flash": "deepseek.deepseek-flash",
     "deepseekpro": "deepseek.deepseek-v4-pro",
     "deepseekvision": "deepseek.deepseek-flash",
-    "gemini": "gemini-3.8-flash",
+    "gemini": "gemini-helium",
+    "google-vertex.gemini": "google-vertex.gemini-4-neon",
     "neon": "gemini-4-neon",
     "gemini4neon": "gemini-4-neon",
     "argon": "gemini-4-argon",
     "gemini4argon": "gemini-4-argon",
+    "helium": "gemini-helium",
+    "geminihelium": "gemini-helium",
+    "gemini4helium": "gemini-helium",
+    "gemini-4-helium": "gemini-helium",
+    "google.helium": "google.gemini-helium",
+    "copilot.helium": "copilot.gemini-helium",
+    "google.gemini-4-helium": "google.gemini-helium",
+    "copilot.gemini-4-helium": "copilot.gemini-helium",
     "hydrogen": "gemini-4-hydrogen",
     "gemini4hydrogen": "gemini-4-hydrogen",
     "carbon": "gemini-4-carbon",
@@ -113,6 +126,7 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "muse": "metaai.muse-spark-1.3",
     "musecontrib": "metaai.muse-spark-1.3-contributor",
     "muse-spark": "metaai.muse-spark-1.3",
+    "cascade3": "hf.nvidia/Nemotron-Labs-Cascade-3-30B-A3B?temperature=1.0&top_p=0.95",
     "glimmer": ("hf.meta-models/Muse-Glimmer-30B:together?temperature=1.0&top_p=0.95&top_k=64"),
     "beam": "hf.reflection/Beam-1.0-501B-A23B:together",
     "inkling": "hf.thinkingmachines/Inkling-2-Small:deepinfra",
@@ -135,7 +149,8 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "zaiglm52": "zai.glm-5.2",
     "zaiglm53": "zai.glm-5.3",
     "zaiglm53flash": "zai.glm-5.3-flash",
-    "deepseek-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:fireworks-ai",
+    "deepseek-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai",
+    "deepseek-hf-coreweave": "hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:coreweave",
     "deepseek41-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash:novita",
     "deepseek-v41-hf": "hf.deepseek-ai/DeepSeek-V4.1-Flash:novita",
     "DeepSeek V4.1 Flash (novita)": "hf.deepseek-ai/DeepSeek-V4.1-Flash:novita",
@@ -223,3 +238,44 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "passthrough": "passthrough",
     "playback": "playback",
 }
+
+# Share native Claude aliases only for Google-managed publisher models.
+# https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed
+ANTHROPIC_VERTEX_MODEL_IDS: Final[dict[str, str]] = {
+    model.partition("@")[0]: model
+    for model in (
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+        "claude-sonnet-4-6",
+        "claude-opus-5-6",
+        "claude-opus-5-5",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-haiku-5-5",
+        "claude-haiku-4-5@20251001",
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+        "claude-fable-5",
+    )
+}
+BUILTIN_MODEL_ALIASES.update(
+    {
+        f"anthropic-vertex.{alias}": f"anthropic-vertex.{ANTHROPIC_VERTEX_MODEL_IDS[target]}"
+        for alias, target in BUILTIN_MODEL_ALIASES.items()
+        if target in ANTHROPIC_VERTEX_MODEL_IDS
+    }
+)
+
+# Vertex accepts the same Gemini aliases without changing their unqualified defaults.
+BUILTIN_MODEL_ALIASES.update(
+    {
+        f"google-vertex.{alias.removeprefix('google.')}": (
+            f"google-vertex.{target.removeprefix('google.')}"
+        )
+        for alias, target in BUILTIN_MODEL_ALIASES.items()
+        if alias != "gemini" and target.startswith(("gemini-", "google.gemini-"))
+    }
+)

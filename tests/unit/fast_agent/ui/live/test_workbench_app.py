@@ -199,7 +199,9 @@ async def test_workbench_layout_reflow_narrow_and_wide() -> None:
     store = SessionActivityStore()
     store.world.model = "claude-sonnet-4-5"
     store.world.context_used_pct = 42.0
-    store.world.mcp_servers["docs"] = MCPServerHealth(server_name="docs", tool_count=4)
+    store.world.mcp_servers["docs"] = MCPServerHealth(
+        server_name="docs", state="connected", tool_count=4
+    )
 
     app_narrow = WorkbenchApp(store=store, default_agent="dev")
     async with app_narrow.run_test(size=(68, 24)) as pilot:
@@ -486,6 +488,107 @@ async def test_composer_real_typing_enter_submits_and_layout_geometry() -> None:
         joined = "\n".join(rendered_payloads)
         assert "**" not in joined
         assert "bold" in joined
+
+
+@pytest.mark.asyncio
+async def test_composer_multiline_stays_enabled_between_turns() -> None:
+    received: list[str] = []
+
+    async def fake_send(text: str, _agent: str) -> None:
+        received.append(text)
+
+    app = WorkbenchApp(send_func=fake_send, default_agent="dev")
+    async with app.run_test(size=(80, 28)) as pilot:
+        editor = app.query_one("#composer-input", TextArea)
+        rule = app.query_one("#composer-rule", ChromeStatic)
+
+        await pilot.press("ctrl+t")
+        assert "Ctrl+J submits" in str(app.query_one("#keybar", ChromeStatic).render())
+        await pilot.press("a", "enter", "b", "alt+enter")
+        await pilot.pause()
+        assert received == ["a\nb"]
+        assert not app.is_turn_active
+        assert editor.text == ""
+
+        await pilot.press("c", "enter", "d")
+        assert received == ["a\nb"]
+        assert editor.text == "c\nd"
+        await pilot.press("ctrl+j")
+        await pilot.pause()
+        assert received == ["a\nb", "c\nd"]
+        assert not app.is_turn_active
+        assert editor.text == ""
+
+        assert rule.display
+        assert "ctrl+j send" in str(rule.render())
+
+        await pilot.press("ctrl+t", "e", "ctrl+j", "f")
+        assert editor.text == "e\nf"
+        assert received == ["a\nb", "c\nd"]
+        await pilot.press("enter")
+        await pilot.pause()
+        assert received == ["a\nb", "c\nd", "e\nf"]
+        assert not rule.display
+
+
+@pytest.mark.asyncio
+async def test_idle_focused_composer_does_not_repaint_its_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SessionActivityStore()
+
+    async def fake_send(_text: str, _agent: str) -> None:
+        pass
+
+    app = WorkbenchApp(
+        send_func=fake_send, reducer=ActivityReducer(store), store=store, default_agent="dev"
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        editor = app.query_one("#composer-input", TextArea)
+        assert editor.has_focus
+        refreshes = 0
+        refresh_lines = editor.refresh_lines
+
+        def track_refresh(y_start: int, line_count: int = 1) -> None:
+            nonlocal refreshes
+            refreshes += 1
+            refresh_lines(y_start, line_count)
+
+        monkeypatch.setattr(editor, "refresh_lines", track_refresh)
+        # Cross Textual's normal 500 ms cursor blink interval.
+        await pilot.pause(0.7)
+        assert refreshes == 0
+
+
+@pytest.mark.asyncio
+async def test_multiline_script_report_submits_separately_from_draft() -> None:
+    store = SessionActivityStore()
+    received: list[str] = []
+
+    async def fake_send(text: str, _agent: str) -> None:
+        received.append(text)
+
+    app = WorkbenchApp(
+        send_func=fake_send,
+        reducer=ActivityReducer(store),
+        store=store,
+        default_agent="dev",
+        initial_multiline=True,
+    )
+    async with app.run_test(size=(90, 30)) as pilot:
+        composer = app.query_one("#composer-input", TextArea)
+        composer.post_message(events.Paste("draft"))
+        await pilot.press("enter")
+        assert composer.text == "draft\n"
+        assert received == []
+
+        report = '<hc from="t4w">Ready</hc>'
+        composer.post_message(events.Paste(report))
+        await pilot.pause()
+        await pilot.press("enter")
+        assert received == [report]
+        assert composer.text == "draft\n"
 
 
 @pytest.mark.asyncio
@@ -1152,7 +1255,10 @@ async def test_workbench_first_start_single_bottom_panel_and_cmdturn_markdown() 
         assert len(cmd_turns) == 1
         prose_widgets = list(app.query(AssistantProseWidget))
         assert len(prose_widgets) == 1
-        assert "/mcp connect" in prose_widgets[0].item.markdown_text
+        help_text = prose_widgets[0].item.markdown_text
+        assert "/mcp connect" in help_text
+        assert "normal mode, `Enter` sends and `Ctrl+J` inserts a newline" in help_text
+        assert "multiline mode, `Enter` inserts a newline and `Ctrl+J` sends" in help_text
         # No ▎◀ agent header on command output!
         for hdr in app.query(ChromeStatic):
             if hdr.id and hdr.id.startswith("asst-hdr-"):

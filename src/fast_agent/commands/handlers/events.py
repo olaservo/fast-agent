@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
+from mcp.client.oauth import OAuthError
 from mcp.shared.exceptions import MCPError
 
 from fast_agent.commands.command_catalog import command_usage_lines
@@ -175,6 +176,8 @@ async def handle_events(
         sections = []
         if aggregator is not None:
             sections.append(_render_status(aggregator))
+        if hc_terminal_id() and isinstance(agent, _HerdrAgent):
+            sections.append(f"Herdr tools: **{agent.herdr_role}**")
         if herdr_status := await _render_herdr_status():
             sections.append(herdr_status)
         if sections:
@@ -255,7 +258,7 @@ async def handle_events(
             _add_markdown(outcome, message, "events unsubscribe")
         else:
             outcome.add_message(EVENTS_USAGE, channel="error", right_info="events")
-    except (ValueError, MCPError) as exc:
+    except (ValueError, MCPError, OAuthError) as exc:
         outcome.add_message(str(exc), channel="error", right_info=f"events {action}")
     return outcome
 
@@ -336,6 +339,12 @@ async def _handle_select(
     if result.message:
         _add_markdown(outcome, result.message, "events select")
     return mutated
+
+
+@runtime_checkable
+class _HerdrAgent(Protocol):
+    @property
+    def herdr_role(self) -> str: ...
 
 
 async def _render_herdr_status() -> str | None:

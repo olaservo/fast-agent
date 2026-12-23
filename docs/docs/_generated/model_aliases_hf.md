@@ -2,6 +2,7 @@
 | --- | --- |
 | `amazon-fmr/ergo` | `amazon-fmr/ergo` |
 | `beam` | `hf.reflection/Beam-1.0-501B-A23B:together` |
+| `cascade3` | `hf.nvidia/Nemotron-Labs-Cascade-3-30B-A3B?temperature=1.0&top_p=0.95` |
 | `DeepSeek V4.1 Flash (novita)` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:novita` |
 | `deepseek-ai/deepseek-v3.1` | `deepseek-ai/deepseek-v3.1` |
 | `deepseek-ai/deepseek-v3.2` | `deepseek-ai/deepseek-v3.2` |
@@ -9,7 +10,9 @@
 | `deepseek-ai/deepseek-v4-pro` | `deepseek-ai/deepseek-v4-pro` |
 | `deepseek-ai/deepseek-v4.1-flash` | `deepseek-ai/deepseek-v4.1-flash` |
 | `deepseek-ai/deepseek-v4.1-flash-1017` | `deepseek-ai/deepseek-v4.1-flash-1017` |
-| `deepseek-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:fireworks-ai` |
+| `deepseek-ai/deepseek-v4.1-flash-1214` | `deepseek-ai/deepseek-v4.1-flash-1214` |
+| `deepseek-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai` |
+| `deepseek-hf-coreweave` | `hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:coreweave` |
 | `deepseek-v41-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:novita` |
 | `deepseek41-hf` | `hf.deepseek-ai/DeepSeek-V4.1-Flash:novita` |
 | `ergo` | `hf.Amazon-FMR/Ergo:amazon-bedrock` |
@@ -46,6 +49,8 @@
 | `kimi26` | `hf.moonshotai/Kimi-K2.6:deepinfra?temperature=1.0&top_p=0.95&reasoning=on` |
 | `kimi26instant` | `hf.moonshotai/Kimi-K2.6:deepinfra?temperature=0.6&top_p=0.95&reasoning=off` |
 | `kimithink` | `hf.moonshotai/Kimi-K3.1-Pro:together` |
+| `meta-models/muse-glimmer-1.5-30b` | `meta-models/muse-glimmer-1.5-30b` |
+| `meta-models/muse-glimmer-1.5-30b-nvfp4` | `meta-models/muse-glimmer-1.5-30b-nvfp4` |
 | `meta-models/muse-glimmer-30b` | `meta-models/muse-glimmer-30b` |
 | `minimax2.5` | `hf.MiniMaxAI/MiniMax-M2.5:novita?temperature=1.0&top_p=0.95&top_k=40` |
 | `moonshotai/kimi-k2` | `moonshotai/kimi-k2` |
@@ -56,6 +61,7 @@
 | `moonshotai/kimi-k2.7-code` | `moonshotai/kimi-k2.7-code` |
 | `moonshotai/kimi-k3` | `moonshotai/kimi-k3` |
 | `moonshotai/kimi-k3.1-pro` | `moonshotai/kimi-k3.1-pro` |
+| `nvidia/nemotron-labs-cascade-3-30b-a3b` | `nvidia/nemotron-labs-cascade-3-30b-a3b` |
 | `qwen/qwen3.5-397b-a17b` | `qwen/qwen3.5-397b-a17b` |
 | `qwen/qwen3.6-35b-a3b` | `qwen/qwen3.6-35b-a3b` |
 | `qwen/qwen3.8-2.4t-a95b` | `qwen/qwen3.8-2.4t-a95b` |

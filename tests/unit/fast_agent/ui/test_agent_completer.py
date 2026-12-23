@@ -299,6 +299,18 @@ class _HistoryAgentStub:
         ]
 
 
+@pytest.mark.asyncio
+async def test_classic_completer_yields_native_toolkit_edits() -> None:
+    completer = AgentCompleter(agents=["reviewer"])
+    edits = [
+        edit async for edit in completer.get_completions_async(Document("@rev"), CompleteEvent())
+    ]
+    (edit,) = edits
+    assert isinstance(edit, Completion)
+    assert (edit.text, edit.start_position) == ("reviewer", -3)
+    assert (edit.display_text, edit.display_meta_text) == ("reviewer", "basic")
+
+
 def test_model_reasoning_values_prefer_adaptive_label_over_auto() -> None:
     agent = SimpleNamespace(llm=_ReasoningLlmStub())
     completer = AgentCompleter(
@@ -952,6 +964,12 @@ def test_no_home_session_completion_does_not_create_session_storage(
     assert not (home / "sessions").exists()
 
 
+def test_live_resume_prefill_without_session_manager(settings_override: Any) -> None:
+    settings_override({"session_history": False}, reset_session_mgr=True)
+    completer = AgentCompleter(agents=["agent1"], live_mode=True)
+    assert _complete("/resume 261201-1313-aa13", completer) == []
+
+
 def test_session_completion_uses_shared_title_extraction(
     tmp_path: Path, settings_override: Any
 ) -> None:
@@ -1586,6 +1604,17 @@ def test_get_completions_for_mcp_subcommands() -> None:
     uppercase_names = [c.text for c in uppercase_completions]
 
     assert "connect" in uppercase_names
+
+
+def test_mcp_cache_completes_controls_modes_and_attached_servers() -> None:
+    completer = AgentCompleter(
+        agents=["agent1"],
+        current_agent="agent1",
+        agent_provider=cast("AgentApp", _ProviderStub(_McpAgentStub(["docs"]))),
+    )
+    assert {c.text for c in _complete("/mcp cache ", completer)} == {"refresh", "clear", "mode"}
+    assert [c.text for c in _complete("/mcp cache mode t", completer)] == ["ttl"]
+    assert [c.text for c in _complete("/mcp cache clear d", completer)] == ["docs"]
 
 
 def test_get_completions_for_mcp_disconnect_servers() -> None:
@@ -2932,7 +2961,7 @@ async def test_tools_completion_uses_cached_surface_without_network_or_status_ca
 
     from fast_agent.mcp.mcp_aggregator import ServerStatus
 
-    async def fail_status() -> dict[str, ServerStatus]:
+    async def fail_status(*, initialize: bool = True) -> dict[str, ServerStatus]:
         forbidden_calls.append("collect_server_status")
         raise AssertionError("collect_server_status must not be called during /tools completion")
 

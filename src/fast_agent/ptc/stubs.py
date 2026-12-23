@@ -20,9 +20,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from fast_agent.ptc.builtin_docs import compact_builtin_docs
 from fast_agent.ptc.catalog import ToolRoute
 from fast_agent.ptc.store import STORE_FUNCTION_NAMES, STORE_STUBS
 from fast_agent.ptc.vocabulary import function_order, is_builtin_tool
+from fast_agent.tools.tool_sources import SHELL_TOOL_SOURCE, tool_source
 
 if TYPE_CHECKING:
     from mcp_types import Tool
@@ -258,6 +260,8 @@ def build_functions(
         if profile_names:
             returns = "Any" if function.returns == UNSTRUCTURED_RETURNS else function.returns
             function = replace(function, builtin=False, returns=returns)
+        elif function.builtin and tool_source(tool) == SHELL_TOOL_SOURCE:
+            function = compact_builtin_docs(function, tool)
         functions[python_name] = function
     renamed = {
         f.tool_name: f.python_name
@@ -284,8 +288,23 @@ def render_stubs(functions: Mapping[str, PtcFunction]) -> str:
     return f"from typing import Any, Literal, Required, TypedDict\n\n{STORE_STUBS}\n\n{body}\n"
 
 
+def _shell_examples(text: str) -> str:
+    """Render the built-in shell's direct-mode examples as Python, not JSON."""
+    return (
+        text.replace("background=true", "background=True")
+        .replace("background=false", "background=False")
+        .replace("wake_on_output=true", "wake_on_output=True")
+        # The process tool can be direct-only. The prompt adds a runnable example
+        # when its function is available in the sandbox.
+        .replace("`process(action='stop', ...)`", "the stop action of `process`")
+        .replace("process(action='stop', ...)", "the stop action of `process`")
+        .replace("process(action='wait')", "the wait action of `process`")
+    )
+
+
 def _build_function(tool: Tool, python_name: str, typed_dict_names: set[str]) -> PtcFunction:
     options = tool_ptc_options(tool)
+    shell = bool(options) and tool_source(tool) == SHELL_TOOL_SOURCE
     ptc_schema = options.get("input_schema")
     schema = ptc_schema if isinstance(ptc_schema, Mapping) else tool.input_schema
     properties = schema.get("properties")
@@ -298,12 +317,9 @@ def _build_function(tool: Tool, python_name: str, typed_dict_names: set[str]) ->
     shown = _Renderer(definitions, "display")
 
     parameters: list[PtcParameter] = []
-    used_names: set[str] = set()
+    parameter_names = _parameter_names(properties)
     for schema_name, property_schema in properties.items():
-        parameter_name = _parameter_identifier(str(schema_name))
-        while parameter_name in used_names:
-            parameter_name = f"{parameter_name}_"
-        used_names.add(parameter_name)
+        parameter_name = parameter_names[str(schema_name)]
         is_required = schema_name in required_names
         # Optional parameters keep their exact schema type; only nullable ones accept None.
         annotation = checked.annotation(property_schema, path=parameter_name)
@@ -311,6 +327,8 @@ def _build_function(tool: Tool, python_name: str, typed_dict_names: set[str]) ->
         description = (
             property_schema.get("description") if isinstance(property_schema, Mapping) else None
         )
+        if shell and isinstance(description, str):
+            description = _shell_examples(description)
         parameters.append(
             PtcParameter(
                 python_name=parameter_name,
@@ -346,11 +364,13 @@ def _build_function(tool: Tool, python_name: str, typed_dict_names: set[str]) ->
         returns = _union(members)
     returns_shape = _returns_shape(output_schema, output_definitions)
     description = options.get("description")
+    if not isinstance(description, str):
+        description = tool.description or ""
     return PtcFunction(
         python_name=python_name,
         tool_name=tool.name,
         builtin=is_builtin_tool(tool),
-        description=description if isinstance(description, str) else tool.description or "",
+        description=_shell_examples(description) if shell else description,
         parameters=tuple(parameters),
         accepts_extra=accepts_extra,
         returns=returns,
@@ -629,6 +649,20 @@ def _identifier(name: str) -> str:
     if identifier[0].isdigit():
         identifier = f"_{identifier}"
     return identifier
+
+
+def _parameter_names(properties: Mapping[str, Any]) -> dict[str, str]:
+    # Definition versions ignore property order. Reserve exact names first, then
+    # allocate aliases in a stable order without changing the displayed order.
+    names = {str(key): _parameter_identifier(str(key)) for key in properties}
+    used = {name for name, candidate in names.items() if name == candidate}
+    for name in sorted(names.keys() - used):
+        candidate = names[name]
+        while candidate in used:
+            candidate += "_"
+        names[name] = candidate
+        used.add(candidate)
+    return names
 
 
 def _parameter_identifier(name: str) -> str:

@@ -55,6 +55,18 @@ FORBIDDEN_SEQUENCES: tuple[str, ...] = (
 )
 
 
+def test_idle_command_sheet_does_not_report_a_model_send() -> None:
+    store = SessionActivityStore()
+    store.world.phase = "sending"
+    out = io.StringIO()
+    renderer = PrimaryStreamRenderer(out, cols=100, rows=26, no_color=True)
+    renderer.render(store, elicitation_lines=[("Choose a session", True)])
+    assert "Choose a session" in out.getvalue()
+    assert "sending" not in out.getvalue()
+    renderer.render(store)
+    assert "sending" in out.getvalue()
+
+
 class VirtualVT:
     """Minimal primary-screen VT emulator for verifying differential cursor-up & scrollback."""
 
@@ -600,7 +612,7 @@ async def test_keybindings_and_workbench_handoff() -> None:
     store.world.provider = "anthropic"
     store.world.model = "claude-sonnet-4-6"
     store.world.mcp_servers["fs"] = MCPServerHealth(
-        server_name="fs", state="connected", tool_count=5, call_count=2, avg_latency_ms=18.0
+        server_name="fs", state="connected", tool_count=5, tool_call_count=2, operation_count=2
     )
     turn = TurnRecord(turn_id="t1", turn_number=1, ended_at=time.monotonic())
     store.turns.append(turn)
@@ -764,6 +776,20 @@ async def test_ctrl_c_cancels_active_turn_and_double_ctrl_c_exits() -> None:
     _assert_hygiene(stream.getvalue(), stream.frames)
 
 
+def test_scrollback_decodes_sheet_detail_scroll_gestures() -> None:
+    from fast_agent.ui.live.sheet_host import detail_scroll_delta
+
+    parser = TerminalInputParser()
+    assert not parser.feed(b"\x1b[1;")
+    events = parser.feed(b"2B\x1b[1;2A\x1b[6;2~\x1b[5;2~")
+    assert [detail_scroll_delta(event, line_step=1, page_step=8) for event in events] == [
+        1,
+        -1,
+        8,
+        -8,
+    ]
+
+
 def test_input_parser_handles_chunked_utf8_and_paste() -> None:
     parser = TerminalInputParser()
     # Split a multi-byte UTF-8 char and bracketed paste marker across chunks
@@ -860,7 +886,8 @@ async def test_real_pty_return_clears_icrnl_and_submits() -> None:
 
 
 @pytest.mark.asyncio
-async def test_hc_paste_preserves_unfinished_draft_and_open_elicitation() -> None:
+@pytest.mark.parametrize("multiline", [False, True])
+async def test_hc_paste_preserves_unfinished_draft_and_open_elicitation(multiline: bool) -> None:
     """P0-6: <hc> paste + 200ms \\r must NEVER corrupt a human draft or answer an elicitation."""
     stream = RecordingStream()
     store = SessionActivityStore()
@@ -882,6 +909,7 @@ async def test_hc_paste_preserves_unfinished_draft_and_open_elicitation() -> Non
         cols=90,
         rows=24,
         no_color=True,
+        initial_multiline=multiline,
     )
 
     run_task = asyncio.create_task(session.run())

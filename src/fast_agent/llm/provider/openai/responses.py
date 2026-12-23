@@ -12,6 +12,7 @@ from uuid import uuid4
 from mcp_types import ContentBlock, TextContent, Tool
 from openai import APIError, AsyncOpenAI, AuthenticationError, DefaultAioHttpClient, Omit
 
+import fast_agent.trace as trace
 from fast_agent.config import NATIVE_COMPACTION_DEFAULT, ResponsesProviderSettingsBase
 from fast_agent.constants import (
     ANTHROPIC_CITATIONS_CHANNEL,
@@ -53,6 +54,7 @@ from fast_agent.llm.provider.error_utils import (
     is_empty_completion,
     provider_policy_code,
 )
+from fast_agent.llm.provider.image_observations import align_responses_fit, responses_image_rewrites
 from fast_agent.llm.provider.openai._stream_capture import (
     save_stream_request as _save_stream_request,
 )
@@ -108,8 +110,10 @@ from fast_agent.llm.provider.openai.web_tools import (
 from fast_agent.llm.provider.reasoning_config import reasoning_setting_from_config
 from fast_agent.llm.provider.request_images import (
     ImageBudget,
+    ImageFitReport,
     ResponsesRequestImageFitter,
     has_responses_images,
+    image_slots,
     request_bytes,
 )
 from fast_agent.llm.provider.streaming_timeouts import (
@@ -186,6 +190,15 @@ class _ResponsesCompletionContext:
 
 
 @dataclass(slots=True)
+class _ResponsesSseRequest:
+    arguments: dict[str, Any]
+    timeout_seconds: float | None
+    capture_filename: Any
+    image_report: ImageFitReport | None
+    image_trigger: str
+
+
+@dataclass(slots=True)
 class _ResponsesWsContext:
     model_name: str
     normalized_input: list[dict[str, Any]]
@@ -196,6 +209,7 @@ class _ResponsesWsContext:
     timeout: float | None
     started_at: float
     phase_timings: dict[str, float]
+    image_report: ImageFitReport | None = None
 
 
 @dataclass(slots=True)
@@ -1439,6 +1453,7 @@ class ResponsesLLM(
             },
         )
         self._show_responses_sse_fallback_status()
+        self._record_provider_retry(error)
         response, streamed_summary, normalized_input = await self._responses_completion_sse(
             input_items=input_items,
             request_params=request_params,
@@ -1713,6 +1728,7 @@ class ResponsesLLM(
         if self._keep_warm_request or not self._is_empty_responses_completion(message):
             return message
 
+        self._record_retried_completion(Prompt.assistant("", stop_reason=LlmStopReason.END_TURN))
         diagnostics = empty_completion_diagnostics(message)
         self.logger.warning(
             "OpenAI Responses returned no assistant content or tool calls; retrying once",
@@ -1776,7 +1792,7 @@ class ResponsesLLM(
         display_model: str,
         request_params: RequestParams | None = None,
         tools: list[Tool] | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], ImageFitReport | None]:
         normalized, uploaded = await run_with_upload_progress(
             lambda: self._normalize_input_files(client, input_items),
             partial(self._log_upload_progress, model=display_model),
@@ -1784,7 +1800,8 @@ class ResponsesLLM(
         if uploaded:
             # Uploads run after the Sending event here; restore it for the request.
             self._log_chat_progress(self.chat_turn(), model=display_model)
-        if self._responses_image_budget() is not None and has_responses_images(normalized):
+        report = None
+        if self._responses_image_budget() is not None:
             overhead = self._responses_body_overhead(normalized, request_params, tools)
             budget = self._responses_image_budget(overhead_bytes=overhead)
             assert budget is not None
@@ -1804,7 +1821,21 @@ class ResponsesLLM(
                     },
                 )
                 normalized = fitted["input"]
-        return normalized
+        return normalized, report
+
+    def _open_responses_sse_request(self, client: AsyncOpenAI, request: _ResponsesSseRequest):
+        self.logger.debug("Responses request", data=request.arguments)
+        _save_stream_request(request.capture_filename, request.arguments)
+        self._record_image_fit(
+            request.image_report,
+            wire_format="responses",
+            trigger=request.image_trigger,
+        )
+        return self._response_sse_stream(
+            client=client,
+            arguments=request.arguments,
+            timeout_seconds=request.timeout_seconds,
+        )
 
     async def _responses_completion_sse(
         self,
@@ -1817,7 +1848,7 @@ class ResponsesLLM(
         try:
             await self._prepare_responses_client(model_name, "sse")
             async with self._responses_client() as client:
-                normalized_input = await self._normalize_request_files(
+                normalized_input, image_report = await self._normalize_request_files(
                     client,
                     input_items,
                     display_model=model_name,
@@ -1834,16 +1865,28 @@ class ResponsesLLM(
                         **arguments.get("prompt_cache_options", {}),
                         "prewarm": True,
                     }
-                self.logger.debug("Responses request", data=arguments)
                 capture_filename = _stream_capture_filename(self.chat_turn())
-                _save_stream_request(capture_filename, arguments)
                 timeout = request_params.streaming_timeout
                 start_timeout = self._stream_start_timeout(request_params)
-                async with self._response_sse_stream(
-                    client=client,
+                if image_report is not None:
+                    image_report = align_responses_fit(
+                        image_report, normalized_input, arguments["input"]
+                    )
+                else:
+                    # A metadata override replaces the input, not a rewrite of prior slots.
+                    source = (request_params.metadata or {}).get("input", input_items)
+                    if isinstance(source, list):
+                        image_report = responses_image_rewrites(source, arguments["input"])
+                request = _ResponsesSseRequest(
                     arguments=arguments,
                     timeout_seconds=start_timeout,
-                ) as stream:
+                    capture_filename=capture_filename,
+                    image_report=image_report,
+                    image_trigger="budget"
+                    if image_report is not None and image_report.over_budget is not None
+                    else "provider",
+                )
+                async with self._open_responses_sse_request(client, request) as stream:
                     timed_stream = with_stream_idle_timeout(
                         stream,
                         idle_timeout_seconds=timeout,
@@ -1920,7 +1963,7 @@ class ResponsesLLM(
         await self._prepare_responses_client(model_name, "websocket")
         async with self._responses_client() as client:
             phase_started_at = time.perf_counter()
-            normalized_input = await self._normalize_request_files(
+            normalized_input, image_report = await self._normalize_request_files(
                 client,
                 input_items,
                 display_model=f"{model_name} [ws]",
@@ -1959,6 +2002,9 @@ class ResponsesLLM(
             timeout=request_params.streaming_timeout,
             started_at=started_at,
             phase_timings=phase_timings,
+            image_report=align_responses_fit(image_report, normalized_input, arguments["input"])
+            if image_report is not None
+            else responses_image_rewrites(input_items, arguments["input"]),
         )
 
     async def _acquire_responses_ws_attempt(
@@ -2020,9 +2066,38 @@ class ResponsesLLM(
         )
 
         phase_started_at = time.perf_counter()
+        usage = self.usage_accumulator.current_request()
+        if trace.enabled() and (
+            context.image_report is not None or (usage and usage.converter_image_losses)
+        ):
+            wire_input = planned_request.arguments.get("input")
+            full_input = context.arguments.get("input")
+            wire_items = wire_input if isinstance(wire_input, list) else []
+            # The stateful planner only removes a leading prefix, including replayed
+            # assistant items. Use its item offset, not a digest match or image count.
+            skipped_items = len(full_input) - len(wire_items) if isinstance(full_input, list) else 0
+            self._record_image_fit(
+                context.image_report,
+                wire_format="responses",
+                trigger="reconnect"
+                if reconnected
+                else (
+                    "budget"
+                    if context.image_report is not None
+                    and context.image_report.over_budget is not None
+                    else "provider"
+                ),
+                transmitted=image_slots(wire_items, "responses"),
+                skipped_items=skipped_items,
+            )
         await send_response_request(attempt_state.connection.websocket, planned_request)
         self._record_ws_phase(context.phase_timings, "send_request", phase_started_at)
-        attempt_state.stream = WebSocketResponsesStream(attempt_state.connection.websocket)
+        attempt_state.stream = WebSocketResponsesStream(
+            attempt_state.connection.websocket,
+            on_failure_event=partial(
+                self._observe_responses_stream_event_usage, model=context.model_name
+            ),
+        )
         response, streamed_summary = await self._process_responses_ws_stream(
             context, attempt_state.stream
         )
@@ -2275,9 +2350,11 @@ class ResponsesLLM(
                     self._record_responses_ws_failure(
                         failure, attempt=attempt, attempt_state=attempt_state
                     )
+                    self._close_failed_attempt(failure)
                 await self._release_responses_ws_attempt(attempt_state)
 
             if attempt_state.retry_after_release:
+                self._record_provider_retry(failure)
                 reconnected = True
                 self._log_responses_ws_retry(
                     context=context,

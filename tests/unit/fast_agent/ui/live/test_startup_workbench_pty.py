@@ -187,8 +187,14 @@ class _PtyEnv:
     def wait_event(self, name: str, timeout: float = 15.0) -> None:
         end = time.monotonic() + timeout
         while time.monotonic() < end and not any(e.get("event") == name for e in self.events()):
-            time.sleep(0.02)
-        assert any(e.get("event") == name for e in self.events()), f"Missing {name!r}"
+            # Keep consuming frames like a real terminal. A full PTY can block
+            # startup before the fake server receives its initialize request.
+            self.drain(0.02)
+            if self.proc and self.proc.poll() is not None:
+                break
+        assert any(e.get("event") == name for e in self.events()), (
+            f"Missing {name!r}; tail={self.text()[-400:]!r}"
+        )
 
     def wait_for(self, marker: bytes | str, timeout: float = 15.0) -> None:
         end = time.monotonic() + timeout
@@ -224,7 +230,7 @@ class _PtyEnv:
         self.assert_one_screen()
 
 
-def test_remote_startup_returns_primary_terminal_before_auth(tmp_path: Path) -> None:
+def test_remote_startup_authorizes_inside_the_workbench(tmp_path: Path) -> None:
     env = _PtyEnv(tmp_path, "unused", picker=True)
     (tmp_path / "fastagent.config.yaml").write_text(
         "tui:\n  live: true\nmcp:\n  servers:\n    delayed:\n      url: https://example.com/mcp\n"
@@ -233,11 +239,22 @@ def test_remote_startup_returns_primary_terminal_before_auth(tmp_path: Path) -> 
     wrapper = """
 from fast_agent.cli.__main__ import main
 from fast_agent.cli.runtime import agent_setup
-from fast_agent.ui.startup_screen import startup_screen_pending
+from fast_agent.mcp.oauth_prompt import (
+    OAuthCallbackPromptRequest,
+    resolve_live_oauth_callback_prompt,
+)
 
 async def auth(*args, **kwargs):
-    assert not startup_screen_pending()
-    assert input("Callback URL: ") == "example"
+    callback = "http://localhost:3030/callback?code=c&state=s"
+    request = OAuthCallbackPromptRequest(
+        server_name="delayed",
+        authorization_url="https://example.com/authorize",
+        redirect_uri="http://localhost:3030/callback",
+        abort_event=None,
+        reason="test",
+        awaiting_browser=True,
+    )
+    assert await resolve_live_oauth_callback_prompt()(request) == callback
 
 agent_setup.run_cli_flow = auth
 main()
@@ -247,9 +264,31 @@ main()
         assert env.master is not None
         env.wait_for("Choose a model")
         os.write(env.master, b"\r")
-        env.wait_for("Callback URL:")
-        assert env.out.index(LEAVE_ALT) < env.out.index(b"Callback URL:")
-        os.write(env.master, b"example\r")
+        env.wait_for("waiting for browser")
+        env.assert_one_screen()
+        os.write(env.master, b"http://localhost:3030/callback?code=c&state=s")
+        env.wait_for("code=c&state=s")
+        os.write(env.master, b"\r")
+        assert env.wait_exit() == 0
+
+
+@pytest.mark.parametrize("picker", [False, True], ids=["direct", "picker"])
+def test_first_prompt_reports_idle_only_after_startup(tmp_path: Path, picker: bool) -> None:
+    env = _PtyEnv(tmp_path, "barrier", picker=picker)
+    env.env.pop("FAST_AGENT_DISABLE_PROGRAM_STATUS")
+    idle = b"\x1b]7501;state=idle"
+    with env:
+        assert env.master is not None
+        if picker:
+            env.wait_for("Choose a model")
+            env.wait_for(b"\x1b]7501;state=blocked")
+            os.write(env.master, b"\r")
+            env.wait_for(b"\x1b]7501;state=working")
+        env.wait_connecting()
+        assert idle not in env.out
+        (env.ctl / "release").touch()
+        env.wait_for(idle)
+        os.write(env.master, b"\x04")
         assert env.wait_exit() == 0
 
 

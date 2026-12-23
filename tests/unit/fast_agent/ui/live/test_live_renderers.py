@@ -52,15 +52,16 @@ def _build_rich_session() -> tuple[SessionActivityStore, ActivityReducer]:
         state="connected",
         transport="stdio",
         tool_count=12,
-        call_count=5,
-        avg_latency_ms=44.0,
+        tool_call_count=5,
+        operation_count=7,
     )
     store.world.mcp_servers["jira"] = MCPServerHealth(
         server_name="jira",
         state="degraded",
         transport="http",
         tool_count=4,
-        call_count=1,
+        tool_call_count=1,
+        operation_count=1,
     )
     store.world.background_tasks["proc-1"] = BackgroundTaskSnapshot(
         task_id="proc-1",
@@ -966,7 +967,7 @@ def test_payload_capping_cache_and_expanded_ceiling() -> None:
     )
     widget = ToolRowWidget(item)
     rendered = widget._render_body().plain
-    assert "1,000 lines omitted — c copies full" in rendered
+    assert "1,000 lines omitted · c copy full result" in rendered
     assert "line-0000" in rendered
     assert "line-2999" in rendered
     assert item.result_text == big_lines

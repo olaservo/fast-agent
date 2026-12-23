@@ -118,6 +118,7 @@ from fast_agent.ui.live.turn_supervisor import TurnOwner
 from fast_agent.ui.live.widgets import (
     ChromeStatic,
     CopyArtifactRequested,
+    ExpandableCard,
     InspectorPanel,
     LifecycleWhisperWidget,
     LiveComposer,
@@ -126,6 +127,8 @@ from fast_agent.ui.live.widgets import (
     QueuedInputBar,
     ReasoningWidget,
     SandboxCellWidget,
+    SandboxChildWidget,
+    SandboxStdoutWidget,
     SourcesWidget,
     SubagentGroupWidget,
     ToolRowWidget,
@@ -146,6 +149,7 @@ if TYPE_CHECKING:
     from textual.binding import Binding
     from textual.widget import AwaitMount, Widget
 
+    from fast_agent.config import Settings
     from fast_agent.ui.live.styles import DisclosureLevel
     from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
@@ -263,10 +267,12 @@ class _LiveBadge(ChromeStatic):
             app.action_scroll_to_live()
 
 
+_SANDBOX_BRANCH_TYPES = (SandboxChildWidget, SandboxStdoutWidget)
 _EXPANDABLE_WIDGET_TYPES = (
     EarlierTurnsBanner,
     MinimalRollupWidget,
     SandboxCellWidget,
+    *_SANDBOX_BRANCH_TYPES,
     SourcesWidget,
     ToolRowWidget,
     ReasoningWidget,
@@ -274,6 +280,53 @@ _EXPANDABLE_WIDGET_TYPES = (
     PeerCardWidget,
     SubagentGroupWidget,
 )
+
+
+def _nav_actions(focused: Widget) -> tuple[str, str, list[str]]:
+    """Enter action, optional stdout toggle, and copy targets for the focused card."""
+    if not isinstance(focused, ExpandableCard):
+        return "load earlier", "", []
+    if focused.has_result_preview():
+        action = "expand"
+    else:
+        action = "fold" if focused._is_card_open() else "open"
+
+    stdout = ""
+    copies = []
+    if isinstance(focused, SandboxCellWidget):
+        item = focused.item
+        if item.code and not item.code.isspace():
+            copies.append("c code")
+        if item.stdout_text and not item.stdout_text.isspace():
+            if item.state != "executing" or action == "open":
+                stdout = "s expand" if focused.has_stdout_preview() else "s toggle"
+            copies.append("o stdout")
+        if item.result_artifact:
+            copies.append("r result")
+    elif isinstance(focused, SandboxChildWidget):
+        copies.append("c result")  # Only rows with a result artifact are focusable.
+    elif isinstance(focused, SandboxStdoutWidget):
+        copies.append("c stdout")
+    elif isinstance(focused, ToolRowWidget):
+        edit = focused.item.file_edit
+        result = focused.item.result_text or focused.item.error_text
+        if edit and (edit.full_patch or edit.diff_lines):
+            copies.append("c patch")
+        elif result and not result.isspace():
+            copies.append("c result")
+    elif isinstance(focused, ReasoningWidget):
+        copies.append("c reasoning")
+    elif isinstance(focused, SourcesWidget):
+        copies.append("c sources")
+    elif isinstance(focused, PeerCardWidget):
+        copies.append("c message")
+    elif isinstance(focused, LifecycleWhisperWidget) and focused._summary_text():
+        copies.append("c summary")
+    elif isinstance(focused, SubagentGroupWidget) and any(
+        row.child_session_id for row in focused.item.rows.values()
+    ):
+        copies.append("c resume")
+    return action, stdout, copies
 
 
 class _TranscriptScroll(VerticalScroll):
@@ -501,6 +554,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             "toggle_multiline",
             "paste_clipboard_image",
             "open_model_picker",
+            "insert_model",
             "clear_attachments",
             "force_redraw",
             "clear_screen",
@@ -558,12 +612,12 @@ class WorkbenchApp(FullscreenApp[str | None]):
         on_cycle_web_fetch: Callable[[], str | None] | None = None,
         completion_adapter: Any | None = None,
         editor_fn: Callable[..., Any] | None = None,
-        open_url_fn: Callable[[str], object] | None = None,
         copy_fn: Callable[[str], bool] | None = None,
         plugin_keymap: PluginKeymap | None = None,
         on_plugin_shortcut: Callable[[PluginKeyBinding], Awaitable[None]] | None = None,
         connecting: bool = False,
         startup_status: str = "Connecting tools",
+        settings: Settings | None = None,
     ) -> None:
         super().__init__()
         self._app_context: contextvars.Context | None = None
@@ -612,7 +666,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 available_agents=self.available_agents,
             )
 
-        self._open_url_fn = open_url_fn
         self._copy_fn = copy_fn
         self._plugin_keymap: PluginKeymap | None = plugin_keymap
         self._chord_matcher: ChordMatcher | None = (
@@ -686,6 +739,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._migration_toasts_shown: set[str] = set()
         self._was_sticky_before_nav: bool = False
         self._nav_dimmed: set[Widget] = set()
+        self._nav_bar_cache: tuple[Widget, int, Text] | None = None
         self._live_badge_baseline_count: int = 0
         self._last_live_badge_label: str = "↓ live · End"
         self._sync_scheduler = FrameScheduler(self._flush_store_sync, interval_s=0.033)
@@ -712,10 +766,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
         from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
+        if settings is None:
+            settings = get_settings()
         self.completion_adapter = (
             completion_adapter
             if completion_adapter is not None
             else CompletionAdapter(
+                settings=settings,
+                recent_models=lambda: self.store.recent_models,
                 agents=self.available_agents,
                 current_agent=self.current_agent,
                 agent_provider=self.prompt_provider,
@@ -733,9 +791,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             is_stopping=lambda: self._stopping,
             notify_toast=self.set_toast,
             on_draft_state_changed=self._refresh_header_and_phase,
-            open_url_fn=open_url_fn,
             copy_fn=copy_fn,
             allow_sync_attachment_fallback=True,
+            settings=settings,
         )
         if hasattr(self.reducer, "add_file_touched_listener"):
             self.reducer.add_file_touched_listener(self._on_file_touched)
@@ -752,7 +810,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
             agent_name=self.current_agent,
         )
 
-        settings = get_settings()
         self.theme = "ansi-light" if settings.logger.code_theme == "ansi_light" else "ansi-dark"
 
     def compose(self) -> ComposeResult:
@@ -870,6 +927,17 @@ class WorkbenchApp(FullscreenApp[str | None]):
     def _on_file_mutated(self, _path: str) -> None:
         self.completion_adapter.invalidate_paths()
 
+    def set_startup_status(self, status: str) -> None:
+        """Say what startup is waiting on, in the connecting status bar."""
+        if not self._in_app_context() and self._app_context is not None:
+            self._run_in_app_context(self.set_startup_status, status)
+            return
+        if not self._connecting or status == self._startup_status:
+            return
+        self._startup_status = status
+        if self._ui_mounted and self._w_keybar is not None:
+            self._refresh_keybar(self._w_keybar)
+
     def startup_has_input(self) -> bool:
         """Return True when the user has a non-empty draft or queued startup input."""
         if not self._in_app_context() and self._app_context is not None:
@@ -960,6 +1028,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 self.store.startup_dismissed = True
                 self._request_bottom_scroll()
             self._turn_owner.drain_if_idle()
+        # The runner has now restored TTY control output under Textual capture.
+        # Report readiness only after initial or queued input has claimed its turn.
+        self._report_prompt_mark("C" if self._turn_owner.is_busy else "A")
         self.sync_from_store()
 
     def _can_start_turn(self) -> bool:
@@ -1100,7 +1171,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
         # Scrolling, resizing and expanding cards can expose rows without changing focus.
         self.screen.screen_layout_refresh_signal.subscribe(
-            self, lambda _: self._sync_nav_lowlight(), immediate=True
+            self, lambda _: self._on_nav_layout(), immediate=True
         )
         self._unsubscribe_store = self.store.subscribe(self._on_store_changed)
         self.set_interval(0.10, self._on_tick)
@@ -1117,10 +1188,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 self._enqueue_or_run(first_prompt)
             else:
                 self._turn_owner.drain_if_idle()
-        if self._turn_owner.is_busy:
-            self._report_prompt_mark("C")
-        else:
-            self._report_prompt_mark("A")
+            self._report_prompt_mark("C" if self._turn_owner.is_busy else "A")
         self._request_bottom_scroll()
         self.sync_from_store()
         self.call_later(self._request_bottom_scroll)
@@ -1186,6 +1254,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._app_context = None
         self._ui_mounted = False
         self._nav_dimmed.clear()
+        self._nav_bar_cache = None
         self._w_keybar = None
         self._w_phase_ribbon = None
         self._w_composer = None
@@ -1271,6 +1340,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             world.version,
             world.latest_version,
             world.update_command,
+            world.exec_cwd or world.cwd,
+            world.herdr_terminal_id,
+            self.multiline_mode,
             no_color,
             ascii_only,
         )
@@ -1278,11 +1350,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
             return
 
         lines = render_startup_lines(
+            multiline=self.multiline_mode,
             cols=cols,
             max_rows=avail_rows,
             version=world.version,
             latest_version=world.latest_version,
             update_command=world.update_command,
+            cwd=world.exec_cwd or world.cwd,
+            herdr_terminal_id=world.herdr_terminal_id,
             no_color=no_color,
             ascii_only=ascii_only,
         )
@@ -1857,6 +1932,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
         focused = self.focused
         if not isinstance(focused, _EXPANDABLE_WIDGET_TYPES):
             return None
+        # Reuse the card list position and disclosure hints across animation ticks.
+        cached = self._nav_bar_cache
+        if cached is not None and cached[0] is focused and cached[1] == cols:
+            return cached[2]
         expandables = self._list_expandable_widgets()
         if not expandables or focused not in expandables:
             return None
@@ -1866,22 +1945,36 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
         ascii_mode = resolve_glyph_set() is ASCII_GLYPHS
         sep = " . " if ascii_mode else " · "
-        if ascii_mode:
-            base = (
-                f"NAV {idx}/{total}{sep}up/dn/tab move{sep}enter open"
-                f"{sep}lt/rt fold{sep}c copy{sep}esc back"
-            )
-        else:
-            base = (
-                f"NAV {idx}/{total}{sep}↑↓/tab move{sep}⏎ open{sep}←→ fold{sep}c copy{sep}esc back"
-            )
-        if isinstance(focused, SandboxCellWidget):
-            extra = f"{sep}s stdout{sep}o out{sep}r res"
-            if len(base) + len(extra) <= cols:
-                base += extra
+        enter = "enter" if ascii_mode else "⏎"
+        position = f"NAV {idx}/{total}"
+        action, stdout, copies = _nav_actions(focused)
+        toggle = f"{enter} {action}"
+        hints = [position, toggle]
+        if stdout:
+            hints.append(f"{stdout} stdout")
+        if copies:
+            hints.append("copy: " + "  ".join(copies))
+        base = sep.join(hints)
         if len(base) > cols:
-            base = base[: max(1, cols - 1)] + ("." if ascii_mode else "…")
-        return Text(base, style=resolve_style("structure"))
+            # Compact the copy group first; drop the counter before dropping commands.
+            sep = "  "
+            local = sep.join(filter(None, (toggle, stdout, " ".join(copies))))
+            if len(position) + len(sep) + len(local) > cols:
+                position = "NAV"
+            base = position + sep + local
+            if len(base) > cols:
+                base = position
+                for hint in (toggle, stdout, *copies):
+                    if hint and len(base) + len(sep) + len(hint) <= cols:
+                        base += sep + hint
+        move = "up/dn/tab move" if ascii_mode else "↑↓/tab move"
+        for suffix in (f"{move}{sep}esc back", "esc back", "esc"):
+            if len(base) + len(sep) + len(suffix) <= cols:
+                base += sep + suffix
+                break
+        bar = Text(base, style=resolve_style("structure"))
+        self._nav_bar_cache = (focused, cols, bar)
+        return bar
 
     def _render_keybar(self, *, cols: int | None = None) -> Text:
         if cols is None:
@@ -2351,11 +2444,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._cancel_pending_chord()
         self._chord_matcher = ChordMatcher(keymap) if keymap.bindings else None
 
-    def open_external_url(self, url: str) -> bool:
-        if not self._in_app_context() and self._app_context is not None:
-            return self._run_in_app_context(self.open_external_url, url)
-        return self._host_services.open_external_url(url)
-
     def copy_text(self, text: str) -> bool:
         if not self._in_app_context() and self._app_context is not None:
             return self._run_in_app_context(self.copy_text, text)
@@ -2446,7 +2534,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         try:
             sheet = ElicitationInteractiveSheet(
                 request,
-                open_url_fn=self.open_external_url,
                 copy_fn=self.copy_text,
                 edit_fn=self.edit_text_externally,
             )
@@ -2527,9 +2614,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
             w = widget_ref[0]
             if w is not None:
                 self._unregister_sheet(w)
-                if w.is_mounted:
-                    with suppress(Exception):
-                        w.remove()
+                # mount() attaches synchronously. Cancellation can close the
+                # host before the Mount event has run; still prune the sheet.
+                if w.is_attached:
+                    w.remove()
             if not self._stopping:
                 _restore_top_or_composer(w)
 
@@ -2550,9 +2638,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 for existing in list(self._active_sheets):
                     if self._sheet_kinds.get(existing, "user") == "user":
                         existing.host.finish(None)
-                        self._unregister_sheet(existing)
-                        if existing.is_mounted:
-                            with suppress(Exception):
+                        # Directly mounted sheets may not have our finish callback.
+                        if existing in self._active_sheets:
+                            self._unregister_sheet(existing)
+                            if existing.is_attached:
                                 existing.remove()
                 first_blocking_idx = next(
                     (
@@ -2593,9 +2682,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         finally:
             host.finish(None)
             self._unregister_sheet(widget)
-            if widget.is_mounted:
-                with suppress(Exception):
-                    widget.remove()
             if not self._stopping:
                 _restore_top_or_composer(widget)
                 self._sync_scheduler.flush_if_dirty()
@@ -2629,6 +2715,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
     def _transcript_nav_active(self) -> bool:
         return self._open_sheet() is None and isinstance(self.focused, _EXPANDABLE_WIDGET_TYPES)
 
+    def _on_nav_layout(self) -> None:
+        # Card toggles consume their own key/click events without changing focus.
+        self._nav_bar_cache = None
+        self._sync_nav_lowlight()
+        if self._ui_mounted and self._w_keybar is not None and self._transcript_nav_active():
+            self._refresh_keybar(self._w_keybar)
+
     def _sync_nav_lowlight(self) -> None:
         dimmed: set[Widget] = set()
         if self._ui_mounted and self._transcript_nav_active():
@@ -2636,6 +2729,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
             dimmed = scroll.nav_items_in_view()
             if self.focused is not None:
                 dimmed.discard(self.focused)
+                if isinstance(self.focused, _SANDBOX_BRANCH_TYPES) and isinstance(
+                    self.focused.parent, SandboxCellWidget
+                ):
+                    dimmed.discard(self.focused.parent)
 
         for widget in self._nav_dimmed - dimmed:
             widget.remove_class("nav-dimmed")
@@ -2653,8 +2750,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._refresh_header_and_phase()
 
     def on_descendant_focus(self, _event: events.DescendantFocus) -> None:
-        # Clicking a long source list should reveal its first link, not its last.
-        if isinstance(self.focused, SourcesWidget) and self._sticky_bottom:
+        # Opening a long source list or result should reveal its start, not its end.
+        if self._sticky_bottom and isinstance(
+            self.focused, (SourcesWidget, SandboxCellWidget, *_SANDBOX_BRANCH_TYPES, ToolRowWidget)
+        ):
             self._was_sticky_before_nav = True
             self._release_sticky_bottom()
         sheet = self._open_sheet()
@@ -2875,6 +2974,25 @@ class WorkbenchApp(FullscreenApp[str | None]):
             with suppress(NoMatches):
                 composer_history = self.query_one("#live-composer", LiveComposer).get_history()
         return collect_prompt_history(composer_history, self.store)
+
+    def action_insert_model(self) -> None:
+        if self._open_sheet() is not None:
+            return
+        self.run_worker(self._run_insert_model(), group="insert_model", exclusive=True)
+
+    async def _run_insert_model(self) -> None:
+        comp = self.query_one("#live-composer", LiveComposer)
+        comp.dismiss_completion_menu()
+        edit = await self._host_services.pick_model(
+            self.run_sheet,
+            lambda: comp.text[: comp.get_caret()],
+            activate_provider_fn=self.command_io.activate_model_provider,
+            is_turn_active=lambda: self.is_turn_active,
+        )
+        if edit and self._ui_mounted:
+            start, text = edit
+            comp.insert_token_at_cursor(text, replace_from=start)
+            comp.focus_input()
 
     def action_find_file(self) -> None:
         if self._open_sheet() is not None:
@@ -3189,6 +3307,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
             if not widget.display:
                 continue
             if isinstance(widget, expandable_types):
+                if isinstance(widget, _SANDBOX_BRANCH_TYPES) and not all(
+                    ancestor.display for ancestor in widget.ancestors
+                ):
+                    continue
                 has_body_fn = getattr(widget, "has_expandable_body", None)
                 if callable(has_body_fn) and not has_body_fn():
                     continue
@@ -3379,7 +3501,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
     def action_toggle_multiline(self) -> None:
         self.multiline_mode = not self.multiline_mode
-        mode_lbl = "multiline (Alt+Enter submits)" if self.multiline_mode else "normal"
+        self._sync_startup_screen()
+        mode_lbl = "multiline (Ctrl+J submits)" if self.multiline_mode else "normal"
         self.set_toast(f"input: {mode_lbl}")
         self._refresh_header_and_phase()
 
@@ -3699,6 +3822,17 @@ class WorkbenchApp(FullscreenApp[str | None]):
                         event.stop()
                         await self._replay_chord_events(step.buffered_events)
                         return
+            # The global Find file / Cycle agent bindings have priority over the editor.
+            if (
+                event.key in ("ctrl+p", "ctrl+g")
+                and isinstance(self.focused, _ComposerTextArea)
+                and self._w_composer is not None
+                and (address := self._w_composer.selected_herdr_address())
+            ):
+                event.prevent_default()
+                event.stop()
+                self._host_services.navigate_herdr(address, peek=event.key == "ctrl+p")
+                return
             if self._is_composer_typing_key(event):
                 self._last_composer_input_at = time.monotonic()
         if (

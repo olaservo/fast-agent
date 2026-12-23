@@ -65,7 +65,7 @@ Inkling 2 Small requires reasoning on both routes: its ladder now starts at
 `minimal` (default `high`), and `none` is rejected upstream. DeepSeek V4.1 Flash
 10 September (`deepseek41-hf`) exposes only `low`, `high`, `max`; these are
 accepted but showed no measurable effort difference. Its 1017 successor
-(`deepseek-hf`) still supports `none`/off. The unprobed 0731 checkpoint is
+supports `none`/off. The unprobed 0731 checkpoint is
 unchanged. MiniMax M2.5 on Novita is still served directly and cannot disable
 reasoning; no toggle is offered.
 
@@ -166,47 +166,51 @@ images through HF; native Z.ai PDF/MOV support is not available on HF routes.
 
 ## DeepSeek V4.1 Flash
 
-`deepseek-hf` selects DeepSeek V4.1 Flash on Novita, using the current
-[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
-checkpoint. DeepSeek's native `deepseek-flash` API model has served this
-checkpoint since October 17, 2026, so `deepseek-hf` is the same model as the
-native [DeepSeek](deepseek.md) route:
+`deepseek-hf` selects [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+via Fireworks. Select `deepseek-hf-coreweave` to use the same checkpoint via
+CoreWeave. Both routes pin the December 14 checkpoint, which the
+[native DeepSeek route](deepseek.md) also serves as `deepseek-flash`.
 
 ```bash
 fast-agent --model deepseek-hf
+fast-agent --model deepseek-hf-coreweave
 fast-agent --model "deepseek-hf?reasoning=high"
-fast-agent --model "hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:novita?reasoning=off"
+fast-agent --model "hf.deepseek-ai/DeepSeek-V4.1-Flash-1214:fireworks-ai?reasoning=off"
 ```
 
-`deepseek-hf` resolves to `hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:novita`.
-It supplies no sampling overrides, so the provider's sampling defaults apply.
-`deepseek41-hf`, `deepseek-v41-hf` and `DeepSeek V4.1 Flash (novita)` remain on
-the original September 10 checkpoint (see
-[Original checkpoint](#original-september-10-checkpoint)).
+The profile supports text and image input (JPEG, PNG, WebP and GIF), text
+output and a 1,048,576-token context window. For the 1214 checkpoint, fast-agent
+omits `max_tokens` by default so the provider chooses the output budget. Set an
+explicit limit with `?max_tokens=...` on either alias.
+The [HF request size limit](#inline-images-and-the-request-size-limit)
+still applies to inline images.
 
-The model supports text and image input (JPEG, PNG, WebP and GIF) with text
-output and a 1,048,576-token context window. Fast-agent advertises a
-393,216-token output ceiling, also reported by Novita's rejection of a larger
-limit. It omits `max_tokens` by default so the backend default applies;
-`deepseek-hf?max_tokens=...` sends an explicit limit. Contract probes exceeded
-114,000 output tokens with the limit omitted, but did not establish the
-backend's exact default. The HF router's request-body size limit still
-applies (see [inline images](#inline-images-and-the-request-size-limit)).
+Reasoning defaults to `max`. Fast-agent sends `none`, `low`, `high` or `max`
+as top-level `reasoning_effort`; `reasoning=off` sends `none`. Generic efforts
+map from `minimal` to `low`, `medium` to `high` and `xhigh` to `max`.
+Reasoning history is replayed as `reasoning_content`.
 
-Reasoning defaults to `max`, as on the native DeepSeek route. Fast-agent
-exposes `none`, `low`, `high` and `max`, sent unchanged as top-level
-`reasoning_effort`; `reasoning=off` sends `none`. Generic efforts are
-normalized: `minimal` to `low`, `medium` to `high` and `xhigh` to `max`. No
-numeric effort conversion is made. The off/none checks returned no
-reasoning-channel content, although the model can still show its working in
-the visible answer. Reasoning history is replayed as `reasoning_content`.
+Structured output uses `json_schema`. With tools available, the default
+`defer` policy runs a tools-only phase before requesting a schema-only final
+answer without tools. `?structured_tools=always` requests both together.
+Programmatic tool calling (PTC) is on by default for DeepSeek Flash models,
+including earlier checkpoints. Use `?ptc=off` or `--no-ptc` to disable it.
 
-Structured output uses standard `json_schema`. With tools available, the
-default `defer` policy runs a tools-only phase before requesting a schema-only
-final answer without tools. Sending schema and tools together sometimes
-produced a fenced JSON answer that failed validation; the two-phase default
-passed the live conformance checks. `?structured_tools=always` restores the
-combined request.
+Live checks on Fireworks and CoreWeave on December 16, 2026 verified streaming,
+all reasoning settings (including no reasoning-channel output for `off` and `none`), PNG
+input, two parallel tool calls and their follow-up, and schema output both
+directly and after a tool call.
+
+### October 17 checkpoint
+
+To keep using the previous Fireworks route, specify
+`hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:fireworks-ai`.
+The November 15 checks below apply specifically to
+`hf.deepseek-ai/DeepSeek-V4.1-Flash-1017:novita`, not the December route.
+
+On Novita, fast-agent omits `max_tokens` by default. An explicit limit is
+honored up to 393,216 tokens. Combined schema and tool requests sometimes
+produced fenced JSON that failed validation; the two-phase default passed.
 
 PDF, audio and video input are not advertised. Fast-agent removes unsupported
 attachments and warns the user, but the request currently does not tell the
@@ -216,10 +220,6 @@ can write tool-call markup as plain text**, including DeepSeek DSML,
 PDF was removed and on file-listing prompts without tools. That text is not an
 executed tool call. With tools offered, the tested calls were native and
 executed correctly.
-
-Programmatic tool calling is off by default. The PTC stage has not run for
-this checkpoint; this is an inherited default, not a new comparative
-performance finding.
 
 Live fast-agent onboarding on November 15, 2026 verified streaming, every
 exposed reasoning effort including `off`, shell and function tool loops with
@@ -332,6 +332,53 @@ default should not be read as equivalent to the provider default. Use
 ```bash
 fast-agent --model "hf.google/gemma-4-31B-it?reasoning=on"
 ```
+
+## Nemotron Labs Cascade 3 on a dedicated endpoint
+
+Set `hf.base_url` to the endpoint's OpenAI-compatible `/v1` URL and serve
+[nvidia/Nemotron-Labs-Cascade-3-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B)
+under that full model ID. The `cascade3` preset sets temperature 1.0 and
+`top_p=0.95`. It doesn't provision an endpoint.
+
+```bash
+fast-agent --model cascade3 --shell
+fast-agent --model "cascade3?ptc=off" --shell
+```
+
+Thinking and programmatic tool calling are on by default. `reasoning=off`
+sets `chat_template_kwargs.enable_thinking` to false. The dedicated route
+preserves reasoning history and leaves the output limit to the server unless
+you specify `max_tokens`.
+
+The model supports up to 1,048,576 tokens. If the server uses a smaller
+window, set `context_window` to match. Automatic compaction defaults to
+85% of that window; use `compact_at` to choose an earlier threshold.
+
+For vLLM 0.35, use the checkpoint's `nano_v3` reasoning plugin and
+`qwen3_coder` tool parser. `--enable-prefix-caching` also enables aligned
+Mamba caching; omit the [removed `--mamba-cache-mode` flag](https://github.com/vllm-project/vllm/pull/63830).
+
+## Muse Glimmer 1.5 on a dedicated endpoint
+
+Set `hf.base_url` to your endpoint's OpenAI-compatible `/v1` URL and use
+the full ID of the deployed checkpoint. The `glimmer` preset still selects
+the original 30B model on Together.
+
+```bash
+fast-agent --model "hf.meta-models/Muse-Glimmer-1.5-30B?reasoning=high&ptc=on"
+```
+
+For the NVFP4 checkpoint, use `hf.meta-models/Muse-Glimmer-1.5-30B-NVFP4`.
+The dedicated endpoint profile passes `low`, `medium`, `high` or `xhigh`
+(default) via `chat_template_kwargs.reasoning_effort`. It leaves the output
+limit to the server unless you set `max_tokens`.
+
+The model supports up to 1,048,576 tokens, but a deployment may serve less.
+Use `--model-url` for discovery or set `context_window` to the deployed
+limit. The context window doesn't specify a limit on images per prompt.
+For a known limit, set `hf.max_prompt_images` alongside the matching
+`hf.base_url` (for example, `4` or `HF__MAX_PROMPT_IMAGES=4`). The default
+for dedicated endpoints is [adaptive image count fitting](additional.md#images-per-prompt).
 
 ## Muse Glimmer via Together
 
@@ -600,11 +647,15 @@ it builds each request; the conversation history is never changed:
 2. If the request is still larger than `max_request_bytes` (default 10 MiB, or
    `HF_MAX_REQUEST_BYTES`), the oldest images are replaced with a short text placeholder
    until it fits.
-3. If the router still answers 413, the request is resent once with the images trimmed
-   to half its size.
+3. If the router still answers 413, fast-agent removes older images, aiming for
+   half the previous request size. It retries once if the body is smaller, even
+   when the text alone exceeds that target. See the
+   [ATIF retry example in the historical 0.11.0 collection](https://huggingface.co/buckets/evalstate/atif-v2-demo#retry-after-http-413)
+   or the [local 0.11.3 demo guide](https://github.com/evalstate/fast-agent/tree/dev/0.11.3/docs/atif-v2-demo#2-images-in-a-provider-request).
 
-This applies to the Hugging Face router only; requests to a custom `hf.base_url`
-endpoint are sent unchanged. You can also set `HF_MAX_REQUEST_BYTES` in the environment
+These byte and resizing limits apply to the Hugging Face router only.
+Dedicated endpoints use a separate [image count limit](additional.md#images-per-prompt).
+You can also set `HF_MAX_REQUEST_BYTES` in the environment
 (an integer byte limit, or `none`/`0` to disable) when `hf.max_request_bytes` is not
 explicitly configured.
 

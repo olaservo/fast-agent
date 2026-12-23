@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
+BENCHMARK_DIRS = (HERE, HERE / "tb4", HERE / "tb41")
 Json = dict[str, Any]
 
 PRIORITY = {"critical": 0, "high": 1, "medium": 2}
@@ -86,7 +87,8 @@ def trial_links(record: Json, bucket_repo: str) -> tuple[str | None, str | None]
     into the bucket; a Hub trial to its Harbor Hub page, which opens on the trajectory."""
     if path := record.get("path"):
         folder = f"https://huggingface.co/buckets/{bucket_repo}/tree/{path}"
-        return folder, f"{folder}/agent/trajectory.json"  # the Hub's trace viewer
+        filename = "trajectory.atif.jsonl" if record.get("atif_version") == 2 else "trajectory.json"
+        return folder, f"{folder}/agent/{filename}"
     if job := record.get("job"):
         page = f"{HUB_JOBS}{job}/trials/{record['name']}"
         return f"{page}?tab=artifacts", page
@@ -174,6 +176,7 @@ def build(
             where[t["name"]] = (task, i, t)
 
     review = run.get("review") or {}
+    expanded = set(review.get("expanded_trials", []))
     decisions: dict[str, Json] = {}
     for d in review.get("disqualified", []):
         decisions[d["trial"]] = {"decision": "disqualified", "reason": d["reason"]}
@@ -234,6 +237,11 @@ def build(
         top = PRIORITY.get(findings[0]["priority"], 9) if findings else 9
         if name not in decisions and not (rewarded and top <= PRIORITY["high"]):
             continue
+        # For detailed reviews, show the sequence of events, not just the top three.
+        if name in expanded:
+            findings.sort(key=lambda f: f["moments"][0]["step"])
+        else:
+            findings = findings[:MAX_FINDINGS]
         task, attempt, record = where[name]
         folder, trace = trial_links(record, bucket_repo)
         cards.append(
@@ -245,11 +253,14 @@ def build(
                 **decisions.get(name, {"decision": None, "reason": None}),
                 "folder": folder,
                 "trace": trace,
-                "findings": findings[:MAX_FINDINGS],
+                "findings": findings,
+                **({"expanded": True} if name in expanded else {}),
             }
         )
     order = {"disqualified": 0, "cleared": 1, "auto-cleared": 2, None: 3}
-    cards.sort(key=lambda c: (order[c["decision"]], c["task"], c["attempt"]))
+    if sum(bool(c.get("expanded")) for c in cards) != len(expanded):
+        raise SystemExit(f"{run_id}: missing evidence card for expanded trial")
+    cards.sort(key=lambda c: (order[c["decision"]], not c.get("expanded"), c["task"], c["attempt"]))
 
     titles = allowance_titles or {}
     groups = {g["id"]: g["rows"] for g in highlights["groups"]}
@@ -314,7 +325,7 @@ def check_clean(doc: Json) -> None:
 
 
 def _run_file(name: str) -> Path:
-    return next(p / name for p in (HERE / "runs", HERE / "tb4" / "runs") if (p / name).exists())
+    return next(path for base in BENCHMARK_DIRS if (path := base / "runs" / name).exists())
 
 
 def relink(run_id: str, bucket_repo: str) -> int:
@@ -346,8 +357,8 @@ def main() -> None:
 
     repos = {
         r["id"]: (r.get("bucket") or {}).get("repo", "evalstate/published-benchmarks")
-        for manifest in (HERE / "manifest.json", HERE / "tb4" / "manifest.json")
-        for r in json.loads(manifest.read_text())["runs"]
+        for base in BENCHMARK_DIRS
+        for r in json.loads((base / "manifest.json").read_text())["runs"]
     }
     if args.relink:
         runs = [args.run] if args.run else sorted(p.stem for p in (HERE / "moments").glob("*.json"))
