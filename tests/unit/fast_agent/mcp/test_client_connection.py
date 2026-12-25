@@ -2,6 +2,7 @@ import json
 import warnings
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from importlib.util import find_spec
 from typing import Literal, cast
 
 import anyio
@@ -50,9 +51,12 @@ from fast_agent.mcp.skills_extension import (
 from fast_agent.mcp.tool_result_metadata import url_elicitation_required_payload
 from fast_agent.mcp.uri_security import is_file_uri
 
+EXPECTED_SKILLS_SETTINGS = {"revision": "2"} if find_spec("mcp_skills_v2") else {}
+
 
 class StatefulStreamableHTTPSimulator:
     def __init__(self, *, terminal_message: str | None = None, status: int = 400) -> None:
+        self.capabilities: dict[str, object] = {}
         self.status = status
         self.terminal_message = terminal_message
         self.session_id: str | None = None
@@ -79,7 +83,7 @@ class StatefulStreamableHTTPSimulator:
                     "id": payload["id"],
                     "result": {
                         "protocolVersion": "2025-06-18",
-                        "capabilities": {},
+                        "capabilities": self.capabilities,
                         "serverInfo": {"name": "simulator", "version": "1"},
                     },
                 },
@@ -95,7 +99,7 @@ class StatefulStreamableHTTPSimulator:
                     "id": payload["id"],
                     "result": {
                         "supportedVersions": [LATEST_PROTOCOL_VERSION],
-                        "capabilities": {},
+                        "capabilities": self.capabilities,
                         "resultType": "complete",
                     },
                 },
@@ -165,6 +169,7 @@ class BlockingDiscoverStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
 class SkillsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
     def __init__(self) -> None:
         super().__init__()
+        self.definitions: dict[str, object] = {}
         self.requests: list[tuple[str, dict[str, object]]] = []
 
     async def __call__(self, request: httpx2.Request) -> httpx2.Response:
@@ -229,6 +234,7 @@ class SkillsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
             result = {
                 "resultType": "complete",
                 "skill": skill,
+                **self.definitions,
                 "ttlMs": 30_000,
                 "cacheScope": "private",
             }
@@ -684,7 +690,7 @@ async def test_skills_extension_requests_and_parses_results(
             assert meta["io.modelcontextprotocol/protocolVersion"] == LATEST_PROTOCOL_VERSION
             assert isinstance(meta["io.modelcontextprotocol/clientInfo"], dict)
             capabilities = meta["io.modelcontextprotocol/clientCapabilities"]
-            assert capabilities["extensions"][SKILLS_EXTENSION] == {}
+            assert capabilities["extensions"][SKILLS_EXTENSION] == EXPECTED_SKILLS_SETTINGS
 
 
 class GroupsResponseStreamableHTTPSimulator(StatefulStreamableHTTPSimulator):
@@ -954,12 +960,12 @@ async def test_events_extension_requests_and_parses_results(
             assert isinstance(meta, dict)
             capabilities = meta["io.modelcontextprotocol/clientCapabilities"]
             assert capabilities["extensions"][EVENTS_EXTENSION] == {}
-            assert capabilities["extensions"][SKILLS_EXTENSION] == {}
+            assert capabilities["extensions"][SKILLS_EXTENSION] == EXPECTED_SKILLS_SETTINGS
     else:
         assert simulator.initialize_capabilities is not None
         assert simulator.initialize_capabilities["extensions"] == {
             EVENTS_EXTENSION: {},
-            SKILLS_EXTENSION: {},
+            SKILLS_EXTENSION: EXPECTED_SKILLS_SETTINGS,
         }
 
 
@@ -1334,3 +1340,73 @@ async def test_wait_for_transport_closed_returns_when_server_output_ends() -> No
 
         with pytest.raises(MCPError, match="Connection closed"):
             await connection.list_tools()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_v2", "server_v2", "duplicate", "error"),
+    [
+        (False, True, None, "without Skills revision 2"),
+        (True, False, None, "without Skills revision 2"),
+        (True, True, None, None),
+        (True, True, "tools", "Duplicate tool names"),
+        (True, True, "resources", "Duplicate resource URIs"),
+        (True, True, "resourceTemplates", "Duplicate resource templates"),
+    ],
+)
+async def test_skill_definitions_require_negotiation_and_unique_keys(
+    monkeypatch: pytest.MonkeyPatch,
+    client_v2: bool,
+    server_v2: bool,
+    duplicate: str | None,
+    error: str | None,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from mcp.extensions.skills.client import SkillsClientExtension
+
+    class RevisionTwo(SkillsClientExtension):
+        def settings(self) -> dict[str, str]:
+            return {"revision": "2"}
+
+    monkeypatch.setattr("fast_agent.mcp.client_connection.skills_v2_available", lambda: client_v2)
+    monkeypatch.setitem(
+        sys.modules, "mcp_skills_v2", SimpleNamespace(SkillsV2ClientExtension=RevisionTwo)
+    )
+    simulator = SkillsResponseStreamableHTTPSimulator()
+    simulator.capabilities = {
+        "extensions": {SKILLS_EXTENSION: {"revision": "2"} if server_v2 else {}}
+    }
+    definitions = {
+        "tools": {"name": "lookup", "inputSchema": {"type": "object"}},
+        "resources": {"name": "policy", "uri": "shop://policy"},
+        "resourceTemplates": {"name": "order", "uriTemplate": "shop://orders/{id}"},
+    }
+    simulator.definitions = {
+        key: [value, value] if duplicate == key else [value] for key, value in definitions.items()
+    }
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(simulator)) as http_client:
+        transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+        callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+        async with MCPClientConnection(transport, callbacks, protocol_mode="modern") as connection:
+            if error:
+                with pytest.raises(ValueError, match=error):
+                    await connection.get_skill("skill://demo/SKILL.md")
+            else:
+                result = await connection.get_skill("skill://demo/SKILL.md")
+                assert result.tools and result.resources and result.resource_templates
+    meta = simulator.requests[0][1]["_meta"]
+    assert isinstance(meta, dict)
+    capabilities = meta["io.modelcontextprotocol/clientCapabilities"]
+    assert capabilities["extensions"][SKILLS_EXTENSION] == ({"revision": "2"} if client_v2 else {})
+
+
+def test_skills_v2_is_optional(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    transport = streamable_http_client("https://example.test/mcp")
+    callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+    assert not MCPClientConnection(transport, callbacks, skills_enabled=False).skills_v2
+    monkeypatch.setitem(sys.modules, "mcp_skills_v2", None)
+    assert not MCPClientConnection(transport, callbacks).skills_v2

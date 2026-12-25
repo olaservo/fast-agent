@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from fast_agent.mcp.mcp_aggregator import MCPAggregator
+    from fast_agent.skills.mcp_runtime import SkillPrimitives
 
 logger = get_logger("fast_agent.mcp.mcp_aggregator")
 
@@ -397,6 +398,27 @@ async def collect_from_servers(
     return results
 
 
+def _with_skill_resources[T: (Resource, ResourceTemplate)](
+    aggregator: "MCPAggregator",
+    server: str,
+    listed: list[T],
+    select: "Callable[[SkillPrimitives], tuple[T, ...]]",
+) -> list[T]:
+    definitions = [p for key, p in aggregator.active_skill_primitives() if key == server]
+    if not definitions:
+        return listed
+
+    def key(item: Resource | ResourceTemplate) -> str:
+        return item.uri_template if isinstance(item, ResourceTemplate) else item.uri
+
+    merged = {key(item): item for item in listed}
+    for primitives in definitions:
+        for member in select(primitives):
+            if merged.setdefault(key(member), member) != member:
+                raise ValueError(f"Conflicting skill resource: {key(member)}")
+    return list(merged.values())
+
+
 async def list_resources(
     aggregator: "MCPAggregator",
     server_name: str | None = None,
@@ -409,6 +431,7 @@ async def list_resources(
         resources: list[Resource] = await aggregator._list_resources_from_server(
             s_name, check_support=False
         )
+        resources = _with_skill_resources(aggregator, s_name, resources, lambda p: p.resources)
         return [str(resource.uri) for resource in resources if resource.uri is not None]
 
     return await collect_from_servers(
@@ -425,9 +448,10 @@ async def list_resource_templates(
     """List available resource templates from one or all servers."""
 
     async def fetch(s_name: str) -> list[ResourceTemplate]:
-        return list(
-            await list_resource_templates_from_server(aggregator, s_name, check_support=False)
+        templates = await list_resource_templates_from_server(
+            aggregator, s_name, check_support=False
         )
+        return _with_skill_resources(aggregator, s_name, templates, lambda p: p.resource_templates)
 
     return await collect_from_servers(
         aggregator,

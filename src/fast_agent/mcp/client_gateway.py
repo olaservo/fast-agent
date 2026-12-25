@@ -26,6 +26,7 @@ from fast_agent.mcp.definition_tags import extract_primitive_tag
 from fast_agent.mcp.hf_auth import add_forwarded_hf_auth_header
 from fast_agent.mcp.logger_textio import get_stderr_handler
 from fast_agent.mcp.oauth_client import OAuthEventHandler, build_oauth_provider
+from fast_agent.mcp.skills_extension import skills_enabled
 from fast_agent.mcp.stdio_tracking_simple import tracking_stdio_client
 from fast_agent.mcp.transport_tracking import ChannelEvent, ChannelName
 from fast_agent.net import SafeAsyncHTTPTransport as _SafeAsyncHTTPTransport
@@ -280,6 +281,9 @@ def create_client_connection(
         cache=cache,
         protocol_mode=config.protocol_mode,
         groups=config.groups,
+        skills_enabled=skills_enabled(
+            config, callback_runtime.context.config if callback_runtime.context else None
+        ),
     )
 
 

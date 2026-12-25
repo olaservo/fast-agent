@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretBytes, SecretStr, Valid
 
 from fast_agent.mcp.hf_auth import is_hf_space_url, is_huggingface_url
 from fast_agent.mcp.oauth_client import compute_server_identity
+from fast_agent.mcp.skills_extension import skills_enabled, skills_v2_available
 from fast_agent.paths import resolve_home_paths
 
 if TYPE_CHECKING:
@@ -246,6 +247,8 @@ def definition_cache_key(
         env_pairs,
         auth_partition,
     ]
+    if skills_enabled(config, settings) and skills_v2_available():
+        payload.append("skills-v2")
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 

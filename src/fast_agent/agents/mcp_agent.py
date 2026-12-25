@@ -1393,7 +1393,9 @@ class McpAgent(ABC, ToolAgent):
             if self._aggregator.groups_capable_servers() and (
                 builtin_only or name not in self._execution_tools
             ):
-                return await execute_get_group(self._aggregator, arguments)
+                return await execute_get_group(
+                    self._aggregator, arguments, ptc=self._ptc.enabled
+                )
 
         if name == HUMAN_INPUT_TOOL_NAME:
             if builtin_only and self._human_input_runtime_tool() is None:
@@ -3181,7 +3183,7 @@ class McpAgent(ABC, ToolAgent):
             TasksToolRuntime(self._aggregator),
         ]
         if self._mcp_skills_enabled():
-            runtimes.append(McpSkillsToolRuntime(self._aggregator))
+            runtimes.append(McpSkillsToolRuntime(self._aggregator, ptc=self._ptc.enabled))
         return tuple(runtimes)
 
     def events_capable_servers(self) -> frozenset[str]:

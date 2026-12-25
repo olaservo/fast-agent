@@ -63,6 +63,8 @@ from fast_agent.mcp.skills_extension import (
     GetSkillResult,
     ListSkillsResult,
     ReadResourceDirectoryResult,
+    server_supports_skills_v2,
+    skills_v2_available,
 )
 from fast_agent.mcp.tasks_extension import (
     CANCEL_TASK_RESULT_ADAPTER,
@@ -247,11 +249,20 @@ class MCPClientConnection:
         *,
         read_timeout_seconds: float | None = None,
         cache: bool = True,
+        skills_enabled: bool = True,
         protocol_mode: Literal["auto", "modern", "legacy"] = "auto",
         groups: bool = False,
     ) -> None:
         # Loading the SDK's Skills models is unnecessary for an agent without connections.
         from mcp.extensions.skills.client import SkillsClientExtension
+
+        self.skills_v2 = skills_enabled and skills_v2_available()
+        if self.skills_v2:
+            from importlib import import_module
+
+            skills = import_module("mcp_skills_v2").SkillsV2ClientExtension()
+        else:
+            skills = SkillsClientExtension()
 
         # Identify this negotiated client, not the underlying HTTP socket.
         self.connection_token = object()
@@ -287,7 +298,7 @@ class MCPClientConnection:
             extensions=[
                 self._event_streams,
                 self._tasks_extension,
-                SkillsClientExtension(),
+                skills,
                 *([advertise(GROUPS_EXTENSION)] if groups else []),
             ],
             middleware=[NotificationFilter(route_notification)],
@@ -512,6 +523,16 @@ class MCPClientConnection:
         result = await self._request(self.client.request(method, method.params_type(uri=uri)))
         if result.skill.uri != uri:
             raise ValueError(f"skills/get returned {result.skill.uri!r}, not requested URI {uri!r}")
+        if result.tools or result.resources or result.resource_templates:
+            if not self.skills_v2 or not server_supports_skills_v2(self.server_capabilities):
+                raise ValueError("Received primitive definitions without Skills revision 2")
+            for kind, keys in (
+                ("tool names", [tool.name for tool in result.tools or ()]),
+                ("resource URIs", [resource.uri for resource in result.resources or ()]),
+                ("resource templates", [t.uri_template for t in result.resource_templates or ()]),
+            ):
+                if len(set(keys)) != len(keys):
+                    raise ValueError(f"Duplicate {kind} in skills/get")
         return result
 
     async def list_groups(self, *, cursor: str | None = None) -> ListGroupsResult:

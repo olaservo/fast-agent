@@ -14,6 +14,7 @@ from mcp_types import CallToolResult, TextContent, Tool
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.common import create_namespaced_name
+from fast_agent.tools.disclosed_tools import render_disclosed_tools
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -37,6 +38,8 @@ class GroupsAggregatorProtocol(Protocol):
     def groups_capable_servers(self) -> list[str]: ...
 
     def server_display_name(self, server_name: str) -> str: ...
+
+    def announces_disclosed_tools(self, server_name: str) -> bool: ...
 
     async def list_groups(self, server_name: str) -> list[Group]: ...
 
@@ -91,8 +94,13 @@ def _label(group: Group) -> str:
     return group.description
 
 
-def render_group(name: str, display_name: str, result: GetGroupResult) -> str:
-    """The text the model reads for a fetched group."""
+def render_group(
+    name: str, display_name: str, result: GetGroupResult, *, as_functions: bool | None = None
+) -> str:
+    """The text the model reads for a fetched group.
+
+    ``as_functions`` lists tools as ``render_disclosed_tools`` does; None keeps names and descriptions.
+    """
     parts = [f"# Group {name}"]
     if result.instructions:
         parts.append(result.instructions.strip())
@@ -101,7 +109,11 @@ def render_group(name: str, display_name: str, result: GetGroupResult) -> str:
             "## Groups in this group\nFetch one with get_group.\n"
             + "\n".join(f"- {group.name}: {_label(group)}" for group in result.groups)
         )
-    if result.tools:
+    if result.tools and as_functions is not None:
+        parts.append(
+            render_disclosed_tools(display_name, result.tools, as_functions=as_functions)
+        )
+    elif result.tools:
         parts.append(
             "## Tools\nCallable from your next step.\n"
             + "\n".join(
@@ -134,6 +146,8 @@ def render_group(name: str, display_name: str, result: GetGroupResult) -> str:
 async def execute_get_group(
     aggregator: GroupsAggregatorProtocol,
     arguments: Mapping[str, Any] | None = None,
+    *,
+    ptc: bool = False,
 ) -> CallToolResult:
     """Execute the built-in ``get_group`` tool against ``aggregator``."""
     payload: Mapping[str, Any] = arguments or {}
@@ -162,5 +176,10 @@ async def execute_get_group(
         result = await aggregator.get_group(server_name, name)
     except MCPError as exc:
         return _error(str(exc) or type(exc).__name__)
-    text = render_group(name, aggregator.server_display_name(server_name), result)
+    text = render_group(
+        name,
+        aggregator.server_display_name(server_name),
+        result,
+        as_functions=ptc if aggregator.announces_disclosed_tools(server_name) else None,
+    )
     return CallToolResult(content=[TextContent(type="text", text=text)], is_error=False)

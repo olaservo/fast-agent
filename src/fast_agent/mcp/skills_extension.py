@@ -9,17 +9,31 @@ SDK model alone also accepts booleans and numeric strings).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Annotated, Any, Literal
+from importlib.util import find_spec
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from mcp_types import (
     CacheableResult,
     PaginatedResult,
     Resource,
+    ResourceTemplate,
     ServerCapabilities,
+    Tool,
 )
 from pydantic import BaseModel, ConfigDict, Field
 
+if TYPE_CHECKING:
+    from fast_agent.config import MCPServerSettings, Settings
+
 SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
+
+
+def skills_enabled(config: MCPServerSettings, settings: Settings | None) -> bool:
+    return config.skills is not False and (settings is None or settings.skills.mcp.enabled)
+
+
+def skills_v2_available() -> bool:
+    return find_spec("mcp_skills_v2") is not None
 
 
 def _extension_settings(capabilities: ServerCapabilities | None) -> Mapping[str, Any] | None:
@@ -32,6 +46,11 @@ def _extension_settings(capabilities: ServerCapabilities | None) -> Mapping[str,
 def server_supports_mcp_skills(capabilities: ServerCapabilities | None) -> bool:
     """Whether the server declared the SEP-2640 MCP Skills extension."""
     return _extension_settings(capabilities) is not None
+
+
+def server_supports_skills_v2(capabilities: ServerCapabilities | None) -> bool:
+    settings = _extension_settings(capabilities)
+    return settings is not None and settings.get("revision") == "2"
 
 
 def server_supports_directory_read(capabilities: ServerCapabilities | None) -> bool:
@@ -83,6 +102,11 @@ class ListSkillsResult(PaginatedResult, CacheableResult):
 class GetSkillResult(CacheableResult):
     """The response to ``skills/get``."""
 
+    tools: list[Tool] | None = None
+    resources: list[Resource] | None = None
+    resource_templates: list[ResourceTemplate] | None = Field(
+        default=None, alias="resourceTemplates"
+    )
     skill: SkillEntry = Field(alias="skill")
     result_type: Literal["complete"] = Field(default="complete", alias="resultType")
 

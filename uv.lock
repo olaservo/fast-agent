@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12, <3.16"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
@@ -1154,6 +1154,9 @@ privacy-gpu = [
     { name = "onnxruntime-gpu", extra = ["cuda", "cudnn"] },
     { name = "tokenizers" },
 ]
+skills-v2 = [
+    { name = "mcp-skills-v2" },
+]
 tensorzero = [
     { name = "tensorzero" },
 ]
@@ -1204,6 +1207,7 @@ requires-dist = [
     { name = "jsonschema", specifier = "==4.26.0" },
     { name = "keyring", specifier = "==25.7.0" },
     { name = "mcp", extras = ["skills"], specifier = "==2.4.0" },
+    { name = "mcp-skills-v2", marker = "extra == 'skills-v2'", git = "https://github.com/modelcontextprotocol/progressive-disclosure-wg.git?subdirectory=sdk%2Fpython&rev=5b235ea8a2b659dbed58623c0ad90d8060e442f9" },
     { name = "mcp-types", specifier = "==2.4.0" },
     { name = "mslex", specifier = "==1.3.0" },
     { name = "numpy", marker = "extra == 'privacy'", specifier = ">=2.5.5" },
@@ -1239,7 +1243,7 @@ requires-dist = [
     { name = "uvloop", marker = "sys_platform != 'win32'", specifier = "==0.23.0" },
     { name = "watchfiles", specifier = "==1.3.0" },
 ]
-provides-extras = ["azure", "bedrock", "tensorzero", "textual", "batch-parquet", "gepa", "trackio", "privacy", "privacy-gpu", "all-providers", "ptc"]
+provides-extras = ["skills-v2", "azure", "bedrock", "tensorzero", "textual", "batch-parquet", "gepa", "trackio", "privacy", "privacy-gpu", "all-providers", "ptc"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -2249,6 +2253,14 @@ wheels = [
 [package.optional-dependencies]
 skills = [
     { name = "pyyaml" },
+]
+
+[[package]]
+name = "mcp-skills-v2"
+version = "0.1.0.dev0"
+source = { git = "https://github.com/modelcontextprotocol/progressive-disclosure-wg.git?subdirectory=sdk%2Fpython&rev=5b235ea8a2b659dbed58623c0ad90d8060e442f9#5b235ea8a2b659dbed58623c0ad90d8060e442f9" }
+dependencies = [
+    { name = "mcp", extra = ["skills"] },
 ]
 
 [[package]]

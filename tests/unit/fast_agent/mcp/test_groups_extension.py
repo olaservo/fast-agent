@@ -172,3 +172,29 @@ async def test_get_group_tool_needs_a_name_and_a_groups_server() -> None:
     assert missing.is_error
     assert wrong_server.is_error
     assert aggregator.calls == []
+
+
+@pytest.mark.asyncio
+async def test_get_group_lists_tools_as_sandbox_functions_in_code_mode() -> None:
+    result = await execute_get_group(_aggregator(), {"name": "calendar"}, ptc=True)
+
+    text = result.content[0]
+    assert isinstance(text, TextContent)
+    assert "Callable from your next step." in text.text
+    assert "- async def demo__create_event(" in text.text
+    assert text.text.rstrip().endswith("Create a calendar event.")
+
+
+@pytest.mark.asyncio
+async def test_announce_disclosed_tools_off_keeps_the_plain_list() -> None:
+    aggregator = _aggregator()
+    aggregator._attachment_configs["demo"] = MCPServerSettings(
+        name="demo", transport="http", url="http://127.0.0.1:1/mcp", announce_disclosed_tools=False
+    )
+
+    result = await execute_get_group(aggregator, {"name": "calendar"}, ptc=True)
+
+    text = result.content[0]
+    assert isinstance(text, TextContent)
+    assert "- demo__create_event: Create a calendar event." in text.text
+    assert "async def" not in text.text

@@ -180,6 +180,21 @@ async def _attach_aggregator_with_home(
 # ---------------------------------------------------------------------------
 
 
+def test_cache_key_tracks_skills_negotiation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fast_agent.mcp.definition_cache_store.skills_v2_available", lambda: True)
+    server = MCPServerSettings(
+        transport="http", url="https://example.test/mcp", definition_cache=True
+    )
+    settings = Settings()
+    negotiated = definition_cache_key(server, settings=settings)
+    settings.skills.mcp.enabled = False
+    disabled = definition_cache_key(server, settings=settings)
+    assert disabled is not None and negotiated is not None and disabled != negotiated
+    settings.skills.mcp.enabled = True
+    server.skills = False
+    assert definition_cache_key(server, settings=settings) == disabled
+
+
 def test_canonical_key_shared_across_config_card_and_live_connect() -> None:
     salt = b"s" * 32
     url = "https://example.com/mcp?bouquet=ptc"

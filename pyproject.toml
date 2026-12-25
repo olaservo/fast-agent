@@ -56,6 +56,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# https://github.com/modelcontextprotocol/progressive-disclosure-wg/pull/26
+skills-v2 = [
+    "mcp-skills-v2 @ git+https://github.com/modelcontextprotocol/progressive-disclosure-wg.git@5b235ea8a2b659dbed58623c0ad90d8060e442f9#subdirectory=sdk/python",
+]
 # For Azure OpenAI with DefaultAzureCredential support, install with: uv pip install fast-agent-mcp[azure]
 azure = [
     "azure-identity>=1.27.0"

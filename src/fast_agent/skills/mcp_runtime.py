@@ -14,7 +14,14 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
-from mcp_types import BlobResourceContents, ServerCapabilities, TextResourceContents
+from mcp_types import (
+    BlobResourceContents,
+    Resource,
+    ResourceTemplate,
+    ServerCapabilities,
+    TextResourceContents,
+    Tool,
+)
 
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.skills_extension import (
@@ -22,6 +29,8 @@ from fast_agent.mcp.skills_extension import (
     result_cache_scope,
     server_supports_directory_read,
     server_supports_mcp_skills,
+    server_supports_skills_v2,
+    skills_v2_available,
 )
 from fast_agent.skills.mcp_registry import (
     MAX_LIST_PAGES,
@@ -140,12 +149,20 @@ class CachedSkillEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class SkillPrimitives:
+    tools: tuple[Tool, ...] = ()
+    resources: tuple[Resource, ...] = ()
+    resource_templates: tuple[ResourceTemplate, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class ActiveMcpSkill:
     """Acting-window pin (SEP-2640): held from SKILL.md load until eviction/refresh."""
 
     skill: McpRegistrySkill
     activated_at: float
     approved_revision: str | None
+    primitives: SkillPrimitives | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -513,6 +530,9 @@ class McpSkillRuntimeManager:
         server_key = self._aggregator._resolve_server_key(server_name)
         if self._is_skills_capable_key(server_key):
             self._invalidate(server_key)
+            for key, active in list(self._active_skills.items()):
+                if key[0] == server_key and active.primitives:
+                    del self._active_skills[key]
             self._stale_servers.add(server_key)
 
     def on_registry_refreshed(self, server_name: str) -> None:
@@ -831,11 +851,33 @@ class McpSkillRuntimeManager:
         server_key = await self._resolve_skills_server(server)
         display_name = self._aggregator.server_display_name(server_key)
         is_companion_request = path is not None
-        skill = await self._resolve_skill_entry(
-            server_key,
-            skill_uri,
-            use_acting_pin=is_companion_request or offset > 0,
+
+        read_generation = self._generation(server_key)
+        active = self._active_skills.get((server_key, skill_uri))
+        primitives = active.primitives if active else None
+        epoch = self._attachment_epochs.get(server_key, 0)
+        load_primitives = (
+            offset == 0
+            and server_supports_skills_v2(self._aggregator.cached_capabilities(server_key))
+            and skills_v2_available()
         )
+        if load_primitives:
+            skill = (
+                self._cached_skill_entry(server_key, skill_uri, use_acting_pin=True)
+                if path is not None
+                else None
+            )
+            if skill is None or resolve_mcp_skill_target(skill, path)[0] == skill.uri:
+                self._active_skills.pop((server_key, skill_uri), None)
+                skill, primitives = await self._fetch_with_primitives(server_key, skill_uri)
+                if path is not None and resolve_mcp_skill_target(skill, path)[0] != skill.uri:
+                    primitives = None
+        else:
+            skill = await self._resolve_skill_entry(
+                server_key,
+                skill_uri,
+                use_acting_pin=is_companion_request or offset > 0,
+            )
         self._enforce_dynamic_policy(server_key, display_name=display_name, skill=skill)
 
         target_uri, relative_path, expected_resource = resolve_mcp_skill_target(skill, path)
@@ -860,11 +902,28 @@ class McpSkillRuntimeManager:
             is_skill_md=is_skill_md,
         )
 
+        if primitives and read_generation != self._generation(server_key):
+            # The initial subscription refresh can overlap the first read.
+            # Only reuse verified bytes if a fresh manifest and all definitions agree.
+            changed = "Skill changed during verification. Read the skill again."
+            if (
+                not is_skill_md
+                or offset
+                or skill.resources == "dynamic"
+                or not self._is_same_attachment(server_key, epoch)
+                or server_key in self._stale_servers
+            ):
+                raise McpSkillError(changed)
+            generation = self._generation(server_key)
+            current = await self._fetch_with_primitives(server_key, skill_uri)
+            if generation != self._generation(server_key) or current != (skill, primitives):
+                raise McpSkillError(changed)
         if is_skill_md:
             self._active_skills[(server_key, skill.uri)] = ActiveMcpSkill(
                 skill=skill,
                 activated_at=time.monotonic(),
                 approved_revision=skill.revision,
+                primitives=primitives,
             )
             if verified_text is not None:
                 self._cached_skill_md[(server_key, skill.uri)] = verified_text
@@ -953,6 +1012,14 @@ class McpSkillRuntimeManager:
         *,
         use_acting_pin: bool,
     ) -> McpRegistrySkill:
+        cached = self._cached_skill_entry(server_key, skill_uri, use_acting_pin=use_acting_pin)
+        if cached is not None:
+            return cached
+        return await self._fetch_skill_via_get(server_key, skill_uri)
+
+    def _cached_skill_entry(
+        self, server_key: str, skill_uri: str, *, use_acting_pin: bool
+    ) -> McpRegistrySkill | None:
         now = time.monotonic()
         if use_acting_pin:
             active = self._active_skills.get((server_key, skill_uri))
@@ -977,9 +1044,15 @@ class McpSkillRuntimeManager:
                 if skill.uri == skill_uri:
                     return skill
 
-        return await self._fetch_skill_via_get(server_key, skill_uri)
+        return None
 
     async def _fetch_skill_via_get(self, server_key: str, skill_uri: str) -> McpRegistrySkill:
+        skill, _ = await self._fetch_with_primitives(server_key, skill_uri)
+        return skill
+
+    async def _fetch_with_primitives(
+        self, server_key: str, skill_uri: str
+    ) -> tuple[McpRegistrySkill, SkillPrimitives | None]:
         generation = self._generation(server_key)
         try:
             result = await self._aggregator.get_skill(skill_uri, server_key)
@@ -1012,7 +1085,13 @@ class McpSkillRuntimeManager:
                 ttl_ms=explicit_ttl_ms(result),
                 cache_scope=result_cache_scope(result),
             )
-        return skill
+        if not (result.tools or result.resources or result.resource_templates):
+            return skill, None
+        return skill, SkillPrimitives(
+            tuple(result.tools or ()),
+            tuple(result.resources or ()),
+            tuple(result.resource_templates or ()),
+        )
 
     async def _handle_unlisted_static_path(
         self,

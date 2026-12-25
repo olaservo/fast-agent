@@ -17,6 +17,7 @@ from mcp_types import (
     ServerCapabilities,
     TextContent,
     TextResourceContents,
+    Tool,
 )
 
 from fast_agent.constants import MCP_SKILLS_FINGERPRINT_META, READ_MCP_SKILL_TOOL_NAME
@@ -143,6 +144,12 @@ class _FakeAggregator:
 
     async def get_capabilities(self, server_name: str) -> ServerCapabilities | None:
         return self.cached_capabilities(server_name)
+
+    def announces_disclosed_tools(self, server_name: str) -> bool:
+        return True
+
+    def skill_tools(self, server_name: str, uri: str) -> tuple[Tool, ...]:
+        return ()
 
     def skills_capable_servers(self) -> frozenset[str]:
         capable: set[str] = set()
@@ -874,3 +881,39 @@ async def test_unreachable_server_is_not_reported_as_lacking_skills() -> None:
 
     with pytest.raises(McpSkillError, match="is unavailable"):
         await aggregator.mcp_skills.list_skills("srv")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_refresh_during_v2_read_rechecks_resource_definitions(
+    monkeypatch: pytest.MonkeyPatch, changed: bool
+) -> None:
+    monkeypatch.setattr("fast_agent.skills.mcp_runtime.skills_v2_available", lambda: True)
+
+    body = "---\nname: shipping\ndescription: shipping description\n---\n# Shipping\n"
+    entry, _ = _entry("shipping", body)
+    server = _FakeServer(resources={entry.uri: (body, "text/markdown")})
+    agg = _FakeAggregator({"shop": server})
+    caps = server.capabilities()
+    caps.extensions = {"io.modelcontextprotocol/skills": {"revision": "2"}}
+    monkeypatch.setattr(agg, "cached_capabilities", lambda _: caps)
+    runtime = agg.mcp_skills
+    reads = 0
+
+    async def fetch(uri: str, server_name: str) -> GetSkillResult:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            runtime.on_registry_refreshed(server_name)
+        name = "changed" if changed and reads > 1 else "policy"
+        return GetSkillResult(skill=entry, resources=[Resource(uri="shop://policy", name=name)])
+
+    monkeypatch.setattr(agg, "get_skill", fetch)
+    if changed:
+        with pytest.raises(McpSkillError, match="changed during verification"):
+            await runtime.read_skill_or_file("shop", uri=entry.uri)
+        assert not runtime.active_mcp_skills()
+    else:
+        await runtime.read_skill_or_file("shop", uri=entry.uri)
+        assert runtime.active_mcp_skills()
+    assert reads == 2

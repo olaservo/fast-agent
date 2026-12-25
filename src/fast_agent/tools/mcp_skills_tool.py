@@ -36,6 +36,7 @@ from fast_agent.skills.mcp_runtime import (
     McpSkillReadResult,
     _join_root_uri,
 )
+from fast_agent.tools.disclosed_tools import render_disclosed_tools
 
 if TYPE_CHECKING:
     from fast_agent.skills.mcp_runtime import McpSkillRuntimeManager
@@ -119,12 +120,17 @@ class McpSkillsAggregatorProtocol(Protocol):
 
     def skills_capable_servers(self) -> frozenset[str]: ...
 
+    def announces_disclosed_tools(self, server_name: str) -> bool: ...
+
+    def skill_tools(self, server_name: str, uri: str) -> tuple[Tool, ...]: ...
+
 
 @dataclass(frozen=True, slots=True)
 class McpSkillsToolRuntime:
     """Runtime adapter exposing the built-in ``read_mcp_skill`` tool when a server supports skills."""
 
     aggregator: McpSkillsAggregatorProtocol
+    ptc: bool = False
 
     @property
     def tools(self) -> list[Tool]:
@@ -135,7 +141,7 @@ class McpSkillsToolRuntime:
 
     async def call_tool(self, name: str, arguments: Mapping[str, Any] | None) -> CallToolResult:
         del name
-        return await execute_mcp_skills_tool(self.aggregator, arguments)
+        return await execute_mcp_skills_tool(self.aggregator, arguments, ptc=self.ptc)
 
 
 def build_mcp_skills_tool() -> Tool:
@@ -258,7 +264,19 @@ def _truncation_footer(result: McpSkillReadResult) -> str:
     )
 
 
-def _format_skill_md_result(result: McpSkillReadResult) -> CallToolResult:
+def _disclosed_tools_text(
+    aggregator: McpSkillsAggregatorProtocol, result: McpSkillReadResult, *, ptc: bool
+) -> str:
+    server_name = result.skill.server_name
+    if result.offset or not aggregator.announces_disclosed_tools(server_name):
+        return ""
+    tools = aggregator.skill_tools(server_name, result.skill.uri)
+    if not tools:
+        return ""
+    return "\n\n" + render_disclosed_tools(result.server_display_name, tools, as_functions=ptc)
+
+
+def _format_skill_md_result(result: McpSkillReadResult, *, tools: str = "") -> CallToolResult:
     server_esc = _esc(result.server_display_name)
     name_esc = _esc(result.skill.name)
     uri_esc = _esc(result.skill.uri)
@@ -288,7 +306,7 @@ def _format_skill_md_result(result: McpSkillReadResult) -> CallToolResult:
 
     body = result.text or ""
     footer = _truncation_footer(result)
-    wrapped = f"<mcp_skill {' '.join(attrs)}>\n{notice}\n\n{body}{footer}\n</mcp_skill>"
+    wrapped = f"<mcp_skill {' '.join(attrs)}>\n{notice}\n\n{body}{footer}{tools}\n</mcp_skill>"
     return CallToolResult(
         content=[TextContent(type="text", text=wrapped)],
         is_error=False,
@@ -387,6 +405,8 @@ def _serialize_list_skills(result: McpSkillListSkillsResult) -> dict[str, Any]:
 async def execute_mcp_skills_tool(
     aggregator: McpSkillsAggregatorProtocol,
     arguments: Mapping[str, Any] | None,
+    *,
+    ptc: bool = False,
 ) -> CallToolResult:
     """Execute one model-initiated ``read_mcp_skill`` tool call."""
     payload = arguments if isinstance(arguments, Mapping) else {}
@@ -424,7 +444,9 @@ async def execute_mcp_skills_tool(
             max_bytes=max_bytes,
         )
         if read_result.is_skill_md:
-            return _format_skill_md_result(read_result)
+            return _format_skill_md_result(
+                read_result, tools=_disclosed_tools_text(aggregator, read_result, ptc=ptc)
+            )
         if read_result.content_kind == "text":
             return _format_companion_text_result(read_result)
         return _format_media_or_binary_result(read_result)

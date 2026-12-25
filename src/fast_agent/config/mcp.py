@@ -329,6 +329,9 @@ class MCPServerSettings(BaseModel):
     include_instructions: bool = True
     """Whether to include this server's instructions in the system prompt (default: True)."""
 
+    announce_disclosed_tools: bool = True
+    """Whether reading a group or a skill lists the tools it brought, by the names the model calls (default: True)."""
+
     groups: bool = True
     """Whether to negotiate the draft Groups extension (io.modelcontextprotocol/groups) with this server (default: True)."""
 

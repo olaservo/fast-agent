@@ -1,0 +1,5 @@
+mcp:
+  servers:
+    shop:
+      command: python
+      args: [examples/mcp/skills-v2/bookshop.py]
