@@ -375,13 +375,14 @@ def run_tool_search(
     offset: int = 0,
     byte_limit: int | None = None,
     cell_state: CellSearchState | None = None,
+    describe_listed: bool = False,
 ) -> ToolSearchResult:
     """Search the catalog, returning model-facing text and display information.
 
     ``byte_limit`` is how much of an ``exec_sandbox`` result the model sees; the text returned
     fits inside it with room for the result's framing. When ``cell_state`` is provided, sibling
     calls in the same ``exec_sandbox`` run share a byte budget and skip repeating full stubs
-    already emitted earlier in that run.
+    already emitted earlier in that run. ``describe_listed`` adds descriptions to a server listing.
     """
     if query is not None and not isinstance(query, str):
         raise TypeError("search_tools() query must be a str or None")
@@ -425,6 +426,7 @@ def run_tool_search(
         seen_full=seen_full,
         remaining_cell=remaining_cell if cell_budget_active else None,
         newly_shown_full=newly_shown_full,
+        describe_listed=describe_listed,
     )
     page = _result_page(result.text, offset, budget)
     if cell_state is not None:
@@ -466,6 +468,7 @@ def _search_result(
     seen_full: set[str] | None = None,
     remaining_cell: int | None = None,
     newly_shown_full: list[str] | None = None,
+    describe_listed: bool = False,
 ) -> ToolSearchResult:
     source = None
     if server is not None and server.strip():
@@ -489,7 +492,9 @@ def _search_result(
             and catalog.sources[name] == source
             and not _is_excluded(function, excluded)
         ]
-        return _list_source(functions, source, budget, excluded=bool(excluded))
+        return _list_source(
+            functions, source, budget, excluded=bool(excluded), describe=describe_listed
+        )
     index = _documents(catalog)
     documents = [
         document
@@ -642,7 +647,12 @@ def _list_sources(catalog: PtcCatalog) -> ToolSearchResult:
 
 
 def _list_source(
-    functions: list[PtcFunction], source: str, budget: int, *, excluded: bool = False
+    functions: list[PtcFunction],
+    source: str,
+    budget: int,
+    *,
+    excluded: bool = False,
+    describe: bool = False,
 ) -> ToolSearchResult:
     suffix = " (after `exclude`)" if excluded else ""
     header = f"# search_tools: {_count(len(functions), 'function')} in `{source}`{suffix}"
@@ -650,6 +660,7 @@ def _list_source(
     more = "# ... {} more; pass a `query` to search this source."
     room = budget - _size(header) - _size(footer) - _size(more.format(len(functions))) - 2
     lines = [header]
+    listed: list[tuple[int, PtcFunction]] = []
     skipped = 0
     for function in functions:
         line = _signature_line(function, room)
@@ -657,11 +668,23 @@ def _list_source(
             skipped += 1
             continue
         lines.append(line)
+        listed.append((len(lines) - 1, function))
         room -= _size(line) + 1
+    # Every signature comes first. A description is given whole or left out.
+    for index, function in listed if describe else []:
+        description = _listed_description(function)
+        if description and _size(description) + 1 <= room:
+            lines[index] += f"\n{description}"
+            room -= _size(description) + 1
     if skipped:
         lines.append(more.format(skipped))
     lines.append(footer)
     return ToolSearchResult("\n".join(lines), _count(len(functions), "function"))
+
+
+def _listed_description(function: PtcFunction) -> str:
+    lines = function.description.strip().splitlines()
+    return "\n".join(f"    {line}" if line.strip() else "" for line in lines)
 
 
 def _signature_line(function: PtcFunction, room: int) -> str | None:

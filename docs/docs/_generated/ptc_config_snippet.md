@@ -4,6 +4,7 @@
 ptc:
   enabled: null
   search: true
+  describe_listed_functions: false
   function_names: 'canonical'
   direct_tools: []
   nested_tools: []

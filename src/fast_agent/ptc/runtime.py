@@ -851,7 +851,11 @@ class ProgrammaticToolRuntime:
             }
             if catalog.search_active:
                 lookup[SEARCH_FUNCTION_NAME] = _search_function(
-                    catalog, calls, on_search, byte_limit=self._result_byte_limit
+                    catalog,
+                    calls,
+                    on_search,
+                    byte_limit=self._result_byte_limit,
+                    describe_listed=self._settings.describe_listed_functions,
                 )
             lookup.update(self._store.functions())
             try:
@@ -1320,7 +1324,12 @@ def _sandbox_gap_hint(detail: str, catalog: PtcCatalog) -> str:
 
 
 def _search_function(
-    catalog: PtcCatalog, calls: _NestedCalls, on_search: SearchObserver | None, *, byte_limit: int
+    catalog: PtcCatalog,
+    calls: _NestedCalls,
+    on_search: SearchObserver | None,
+    *,
+    byte_limit: int,
+    describe_listed: bool = False,
 ) -> Callable[..., Awaitable[str]]:
     """The host side of ``search_tools``: answered from ``catalog``, recorded like a call.
 
@@ -1337,7 +1346,11 @@ def _search_function(
             trace.action(call_id, SEARCH_FUNCTION_NAME, arguments=kwargs) as receipt,
         ):
             result = run_tool_search(
-                catalog, **kwargs, byte_limit=byte_limit, cell_state=cell_state
+                catalog,
+                **kwargs,
+                byte_limit=byte_limit,
+                cell_state=cell_state,
+                describe_listed=describe_listed,
             )
             if trace.enabled():
                 receipt(CallToolResult(content=[TextContent(type="text", text=result.text)]))

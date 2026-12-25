@@ -359,6 +359,28 @@ def test_search_summary_distinguishes_repeated_and_empty_searches() -> None:
     assert run_tool_search(runtime.catalog, server="unconnected").status == "unknown server"
 
 
+def test_listing_a_source_gives_descriptions_only_when_asked() -> None:
+    runtime = _runtime()
+    runtime.model_tools(
+        [
+            _tool("hf__a", "First.\n\n- one"),
+            _tool("hf__b", "x" * 900),
+            _tool("hf__c", "Last."),
+        ]
+    )
+    plain = run_tool_search(runtime.catalog, server="hf").text
+    assert "First." not in plain
+    described = run_tool_search(runtime.catalog, server="hf", describe_listed=True).text
+    assert "    First.\n\n    - one\nasync def hf__b(" in described
+    assert "x" * 900 in described
+    # Every signature stays, and a description that does not fit is left out whole.
+    tight = run_tool_search(
+        runtime.catalog, server="hf", describe_listed=True, byte_limit=1500
+    ).text
+    assert [f"async def hf__{name}(" in tight for name in "abc"] == [True] * 3
+    assert "First." in tight and "Last." in tight and "xxx" not in tight
+
+
 def test_search_breakdown_only_counts_matches_available_to_the_model() -> None:
     runtime = _runtime()
     runtime.model_tools(

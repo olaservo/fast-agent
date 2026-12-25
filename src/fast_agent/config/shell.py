@@ -416,6 +416,10 @@ class ProgrammaticToolCallingSettings(BaseModel):
     UTF-8 size exceeds 32 KiB. Built-ins and directly exposed tools stay upfront.
     `--ptc-search` forces deferral; `--ptc-all` includes all stubs upfront."""
 
+    describe_listed_functions: bool = False
+    """With `search_tools(server=...)` and no query, give each function's description under its
+    signature, where the result limit allows."""
+
     # ptc-vocab-v0: remove the temporary comparison setting after matched rollout.
     function_names: Literal["canonical", "profile"] = "canonical"
     """Temporary benchmark comparison switch: canonical PTC vocabulary v1 (default), or
