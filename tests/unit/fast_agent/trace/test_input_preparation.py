@@ -173,6 +173,39 @@ async def test_file_paging_reports_line_recovery(
     ]
 
 
+async def test_reader_tool_page_reports_its_own_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_agent.core import harness_tools
+
+    def lookup() -> str:
+        return "unused: substitute the tool result at the dispatch boundary"
+
+    raw = "line\n" * 2000
+    monkeypatch.setattr(harness_tools, "READER_TOOL_NAME", "less")
+    agent = _agent(tmp_path, monkeypatch, tools=[lookup])
+    monkeypatch.setattr(
+        agent, "call_tool", AsyncMock(return_value=CallToolResult(content=[text_content(raw)]))
+    )
+    output = tmp_path / "run.atif.jsonl"
+
+    prepared = await _run_tool(agent, output, "lookup")
+
+    (preview,) = prepared.content
+    assert isinstance(preview, TextContent)
+    assert len(preview.text) < len(raw)
+    assert _transforms(_records(output)) == [
+        {
+            "stage": "tool_result",
+            "call_id": "call-1",
+            "reason": "reader_paging",
+            "before_bytes": len(raw.encode()),
+            "after_bytes": len(preview.text.encode()),
+            "recovery_kind": "reader_tool",
+        },
+    ]
+
+
 async def test_already_budgeted_process_is_not_generic_truncation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

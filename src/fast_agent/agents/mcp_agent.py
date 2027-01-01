@@ -2183,10 +2183,13 @@ class McpAgent(ABC, ToolAgent):
                     recovery["recovery_kind"] = "retained_result"
                 return guidance
 
-            paged = paged or self._saved_first_page(call, original, byte_limit)
+            reader_page = None if paged else self._saved_first_page(call, original, byte_limit)
             if paged is not None:
                 result = paged
                 recovery["recovery_kind"] = "file_line"
+            elif reader_page is not None:
+                result = reader_page
+                recovery["recovery_kind"] = "reader_tool"
             else:
                 result = await bound_tool_result_for_llm(
                     original, byte_limit=byte_limit, retain=retain
@@ -2197,7 +2200,11 @@ class McpAgent(ABC, ToolAgent):
                     "model.input_transform",
                     stage="tool_result",
                     call_id=call.correlation_id,
-                    reason="file_paging" if paged is not None else "text_truncation",
+                    reason="file_paging"
+                    if paged is not None
+                    else "reader_paging"
+                    if reader_page is not None
+                    else "text_truncation",
                     before_bytes=self._canonical_tool_result_text_bytes(original),
                     after_bytes=self._canonical_tool_result_text_bytes(result),
                     **recovery,
