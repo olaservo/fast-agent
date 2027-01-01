@@ -107,8 +107,8 @@ including when you run with `--home <dir>`. If `FAST_AGENT_HOME` is not set,
 `~/.fast-agent/fast-agent.yaml` is used as the global plugin layer when it
 exists.
 
-Only the global file's `plugins` block is merged; other settings still come
-from the normal active config. Global plugins are loaded from the global
+The global file contributes `plugins` and [on-demand MCP servers](../mcp/client-servers.md#global-shortcuts-for-connect).
+Other settings come from the active config. Global plugins are loaded from the global
 `plugins/` directory, while project plugins are loaded from the active
 environment's `plugins/` directory. This allows a central set of slash commands
 to be available across projects while still letting each project enable
@@ -160,6 +160,11 @@ commands:
 Handlers use the same async command-action API as inline `commands:` entries.
 Relative handler paths resolve from the plugin directory, so published plugins
 can be moved between environments without editing command paths.
+
+A plugin tool accepting `ctx: PluginToolContext` can check `ctx.local_shell_enabled`
+before launching local commands. It is false without shell access or when execution
+is delegated to a remote or client runtime. This is a capability signal for trusted
+plugins, not a sandbox for plugin code.
 
 ### Post-user-turn display hooks
 

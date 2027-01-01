@@ -277,6 +277,15 @@ async def test_completion_adapter_muscle_memory_subcommands_ghost_hints_and_past
 
     adapter = CompletionAdapter(agents=["alpha", "beta"], live_extra_commands=LIVE_EXTRA_COMMANDS)
 
+    commands, _ = adapter.query(CompletionQuery(text_before_cursor="/", requested=True))
+    visible = {candidate.text.strip() for candidate in commands}
+    assert {"/view", "/compact"} <= visible
+    assert visible.isdisjoint({"/none", "/minimal", "/calm", "/detail"})
+    modes, _ = adapter.query(CompletionQuery(text_before_cursor="/view ", requested=True))
+    assert [mode.text.strip() for mode in modes] == ["clean", "compact", "standard", "detailed"]
+    compact, _ = adapter.query(CompletionQuery(text_before_cursor="/compact ", requested=True))
+    assert {option.text.strip() for option in compact} == {"preview", "prompt"}
+
     # 1. /co<Tab> completes "/copy " ahead of "/connect" & "/compact"; /con<Tab> completes "/connect "
     cands_co, _ = adapter.query(CompletionQuery(text_before_cursor="/co", requested=True))
     assert cands_co[0].text == "/copy "
@@ -418,8 +427,13 @@ async def test_tool_search_provenance_and_live_tools_select_without_tui_warning(
     model = build_tool_capability_model(None, surface, discovered=store.discovered_tools)
     sheet = ToolCapabilitySheet(model, intent="stage")
     f0 = sheet.frame()
-    assert next(r for r in f0.rows if r.label == "create_issue").badge == "Discovered"
     assert f0.detail is not None  # Stage mode shows detail stub by default
+    sheet.handle(TextEvent("create_issue"))
+    detail = sheet.frame().detail
+    assert detail is not None
+    assert any("Discovered" in line.plain for line in detail.lines)
+    assert any("Not in context" in line.plain for line in detail.lines)
+    sheet.handle(KeyEvent("escape"))
 
     # Toggle detail off & back on with `?`
     sheet.handle(TextEvent("?"))
