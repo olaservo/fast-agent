@@ -18,8 +18,6 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast, runtime
 from urllib.parse import unquote
 
 from mcp_types import ResourceTemplate
-from prompt_toolkit.application.current import get_app_or_none
-from prompt_toolkit.completion import Completer, Completion
 
 from fast_agent.agents.agent_types import AgentType
 from fast_agent.command_actions.accessors import (
@@ -50,13 +48,14 @@ from fast_agent.commands.model_capabilities import (
     service_tier_command_values,
 )
 from fast_agent.commands.renderers.tools_markdown import PTC_QUERY
-from fast_agent.config import get_settings
+from fast_agent.config import MCPServerSettings, get_settings
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.reasoning_effort import available_reasoning_values
 from fast_agent.llm.text_verbosity import available_text_verbosity_values
 from fast_agent.mcp.connect_targets import (
     connect_flag_name,
     connect_flag_requires_value_token,
+    redact_mcp_url,
 )
 from fast_agent.mcp.provider_management import provider_managed_base_url
 from fast_agent.ptc.mentions import TOOL_MENTION_SERVER, resolve_tool_mention_surface
@@ -67,6 +66,7 @@ from fast_agent.ui.prompt.attachment_tokens import (
     encode_local_attachment_reference,
 )
 from fast_agent.ui.prompt.completion_sources import (
+    Completion,
     ToolCompletionEntry,
     _attached_mcp_servers_for_completion,
     make_tool_completion_entry,
@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     from fast_agent.session.session_manager import SessionManager
     from fast_agent.tools.tool_surface import ToolLister
     from fast_agent.types import PromptMessageExtended
+    from fast_agent.ui.prompt.classic_completer import AgentCompleter as AgentCompleter
 
 
 logger = get_logger(__name__)
@@ -229,7 +230,7 @@ def _catalog_command_description(command_name: str) -> str:
     return f"{spec.summary} ({', '.join(dict.fromkeys(examples))})"
 
 
-class AgentCompleter(Completer):
+class CompletionEngine:
     """Provide completion for agent names and common commands."""
 
     _MENTION_RE = re.compile(r"(?:^|\s)(\^[^\s]*)$")
@@ -332,7 +333,7 @@ class AgentCompleter(Completer):
                     rebuilt[k] = v
             self.commands = rebuilt
         self.agent_types = agent_types or {}
-        self._mention_cache: dict[tuple[Any, ...], AgentCompleter._CacheEntry] = {}
+        self._mention_cache: dict[tuple[Any, ...], CompletionEngine._CacheEntry] = {}
         self._mention_cache_ttl_seconds = 3.0
         self._completion_wait_timeout_seconds = 1.5
         self._plugin_completer_cache: dict[
@@ -1161,7 +1162,7 @@ class AgentCompleter(Completer):
         return Completion(
             join_commandline([completion.text]),
             start_position=completion.start_position,
-            display=completion.display,
+            display=completion.display_text,
             display_meta=completion.display_meta,
         )
 
@@ -1271,8 +1272,10 @@ class AgentCompleter(Completer):
             normalized = target_parts.url.strip()
             if normalized:
                 if target_parts.management == "provider":
-                    return provider_managed_base_url(normalized)
-                return normalized
+                    normalized = provider_managed_base_url(normalized)
+                # Query values, fragments and URL credentials do not belong in the menu.
+                endpoint, query, _ = redact_mcp_url(normalized).partition("?")
+                return endpoint.partition("#")[0] + ("?…" if query else "")
 
         if isinstance(target_parts.command, str):
             command = target_parts.command.strip()
@@ -1320,7 +1323,7 @@ class AgentCompleter(Completer):
         configured: set[str] = set()
         server_targets: dict[str, str] = {}
         try:
-            settings = get_settings()
+            settings = get_settings(no_home=self.no_home_mode)
         except Exception:
             return _ConfiguredMcpServers(configured, set(), server_targets)
         if settings.mcp is None:
@@ -1343,9 +1346,20 @@ class AgentCompleter(Completer):
         for name, server_config in registry_data.items():
             server_name = str(name)
             configured.add(server_name)
-            target = self._configured_mcp_server_target(server_config)
-            if target is not None:
-                server_targets[server_name] = target
+            is_global = (
+                isinstance(server_config, MCPServerSettings) and server_config._from_global_home
+            )
+            description = _mcp_server_target_values(server_config).get("description")
+            parts = ["global"] if is_global else []
+            if isinstance(description, str) and description.strip():
+                parts.append(" ".join(description.split()))
+            # Never expose arguments from a shared stdio definition.
+            if not is_global or server_config.url:
+                target = self._configured_mcp_server_target(server_config)
+                if target:
+                    parts.append(target)
+            if parts:
+                server_targets[server_name] = " · ".join(parts)
 
     def _list_configured_mcp_servers(self) -> list[tuple[str, str | None]]:
         runtime_servers = self._runtime_mcp_servers()
@@ -1506,13 +1520,13 @@ class AgentCompleter(Completer):
     def _resource_capability_enabled(capabilities: object | None) -> bool:
         if capabilities is None:
             return False
-        return AgentCompleter._feature_enabled(getattr(capabilities, "resources", None))
+        return CompletionEngine._feature_enabled(getattr(capabilities, "resources", None))
 
     @staticmethod
     def _resource_server_status_enabled(status: object) -> bool:
         return getattr(
             status, "is_connected", None
-        ) is True and AgentCompleter._resource_capability_enabled(
+        ) is True and CompletionEngine._resource_capability_enabled(
             getattr(status, "server_capabilities", None)
         )
 
@@ -1523,7 +1537,7 @@ class AgentCompleter(Completer):
         names = {
             str(server_name)
             for server_name, status in status_map.items()
-            if AgentCompleter._resource_server_status_enabled(status)
+            if CompletionEngine._resource_server_status_enabled(status)
         }
         return sorted(names)
 
@@ -2260,7 +2274,7 @@ class AgentCompleter(Completer):
 
         handlers: dict[
             str,
-            Callable[[AgentCompleter._MentionContext], list[Completion]],
+            Callable[[CompletionEngine._MentionContext], list[Completion]],
         ] = {
             "resource": self._mention_resource_completions,
             "argument_name": self._mention_argument_name_completions,
@@ -2302,12 +2316,12 @@ class AgentCompleter(Completer):
     def _shell_command_completions(
         self,
         text: str,
-        complete_event,
         *,
+        text_inserted: bool,
         completion_requested: bool,
     ) -> list[Completion] | None:
         if text.lstrip().startswith("!"):
-            if complete_event and complete_event.text_inserted:
+            if text_inserted:
                 return []
             # Text after "!" with leading/trailing whitespace stripped
             shell_text = text.lstrip()[1:].lstrip()
@@ -2329,6 +2343,9 @@ class AgentCompleter(Completer):
 
     def _events_capable_servers(self, aggregator: _EventsCompleterAggregator) -> list[str]:
         return sorted(dict.fromkeys(aggregator.events_capable_servers()))
+
+    def _invalidate_prompt(self) -> None:
+        """Allow the classic host to redraw when descriptors become available."""
 
     def _schedule_event_descriptor_fetch(
         self,
@@ -2353,9 +2370,7 @@ class AgentCompleter(Completer):
                 return
             finally:
                 self._event_descriptor_fetches.discard(fetch_key)
-            app = get_app_or_none()
-            if app is not None:
-                app.invalidate()
+            self._invalidate_prompt()
 
         try:
             running = asyncio.get_running_loop()
@@ -2870,7 +2885,10 @@ class AgentCompleter(Completer):
 
         if subcmd == "subscribe":
             if len(completed) == 1:
-                return self._complete_event_servers(aggregator, partial, raw_partial)
+                servers = self._complete_event_servers(aggregator, partial, raw_partial)
+                if self.live_mode and len(servers) == 1 and servers[0].text == raw_partial:
+                    servers.append(Completion("", display="space for events"))
+                return servers
 
             server_name = completed[1]
             if len(completed) == 2:
@@ -2879,7 +2897,7 @@ class AgentCompleter(Completer):
                     self._schedule_event_descriptor_fetch(aggregator.events, server_name)
                     return []
                 can_push = aggregator.events.can_push(server_name)
-                return [
+                events = [
                     Completion(
                         descriptor.name,
                         start_position=-len(raw_partial),
@@ -2890,6 +2908,11 @@ class AgentCompleter(Completer):
                     if (descriptor.supports("poll") or (can_push and descriptor.supports("push")))
                     and (not partial or starts_with_casefold(descriptor.name, partial))
                 ]
+                # Live hides a single exact match. Keep the Tab edit and supply a
+                # non-inserting hint for the next step instead of an empty menu.
+                if self.live_mode and len(events) == 1 and events[0].text == raw_partial:
+                    events.append(Completion("", display="space for arguments"))
+                return events
 
             event_name = completed[2]
             preceding = completed[3:]
@@ -2962,15 +2985,14 @@ class AgentCompleter(Completer):
             if starts_with_casefold(agent, agent_name)
         ]
 
-    def get_completions(self, document, complete_event):
-        """Synchronous completions method - this is what prompt_toolkit expects by default"""
-        text = document.text_before_cursor
+    def complete(
+        self, text: str, *, completion_requested: bool, text_inserted: bool
+    ) -> Iterator[Completion]:
+        """Yield edits for text before the cursor in either prompt host."""
         text_lower = casefold_text(text)
-        completion_requested = bool(complete_event and complete_event.completion_requested)
-
         shell_completions = self._shell_command_completions(
             text,
-            complete_event,
+            text_inserted=text_inserted,
             completion_requested=completion_requested,
         )
         if shell_completions is not None:
@@ -3025,3 +3047,12 @@ class AgentCompleter(Completer):
         hash_completions = self._hash_agent_completions(text)
         if hash_completions is not None:
             yield from hash_completions
+
+
+def __getattr__(name: str):
+    # Preserve the classic import path without pulling its UI into Live.
+    if name == "AgentCompleter":
+        from fast_agent.ui.prompt.classic_completer import AgentCompleter
+
+        return AgentCompleter
+    raise AttributeError(name)

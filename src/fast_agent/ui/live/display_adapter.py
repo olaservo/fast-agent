@@ -26,7 +26,12 @@ from fast_agent.ui.display_suppression import (
     display_tools_enabled,
 )
 from fast_agent.ui.live.hc_parser import parse_hc_shell_commands
-from fast_agent.ui.live.model import CompactionDelta, ImageBlockItem, ToolSearchSummary
+from fast_agent.ui.live.model import (
+    AssistantProseItem,
+    CompactionDelta,
+    ImageBlockItem,
+    ToolSearchSummary,
+)
 from fast_agent.ui.live.reducer import (
     ProjectedToolResult,
     extract_sandbox_code_arg,
@@ -68,6 +73,8 @@ if TYPE_CHECKING:
     from fast_agent.ui.live.reducer import ActivityReducer
     from fast_agent.ui.streaming import StreamContextBaseline, StreamingHandle
     from fast_agent.ui.tool_display import ToolCallDisplayRequest, ToolResultDisplayRequest
+
+    type AssistantResponseCallback = Callable[[str | Text | PromptMessageExtended], None]
 
 
 def _record_result_images(
@@ -286,6 +293,7 @@ class LiveStreamingHandle:
         *,
         agent_name: str = "agent",
         model: str | None = None,
+        on_assistant_response: AssistantResponseCallback | None = None,
     ) -> None:
         self._store = store
         self._reducer = reducer
@@ -295,6 +303,8 @@ class LiveStreamingHandle:
         self._tool_names_by_id: dict[str, str] = {}
         self._web_rows: dict[str, ToolRowItem] = {}
         self._prose_ids: set[str] = set()
+        self._attempt_ids: set[str] = set()
+        self._on_assistant_response = on_assistant_response
         if model:
             self._reducer.set_model(model, notify=False)
 
@@ -311,33 +321,43 @@ class LiveStreamingHandle:
         item = write(text, agent_name=self._agent_name)
         if item is not None:
             self._prose_ids.add(item.item_id)
+            self._attempt_ids.add(item.item_id)
 
     def update_chunk(self, chunk: StreamChunk) -> None:
         if self._closed:
             return
         event = getattr(chunk, "event", "delta")
         reset = bool(getattr(chunk, "reset", False))
-        if reset or event in ("replace", "reset"):
-            text = chunk.text or ""
-            if chunk.is_reasoning:
-                self._reducer.replace_reasoning(text, agent_name=self._agent_name)
-            else:
-                self._write_prose(text, replace=True)
+        if event == "commit":
+            self._reducer.seal_stream_text()
+            self._attempt_ids.clear()
             return
         if event == "rollback":
-            if chunk.is_reasoning:
-                self._reducer.replace_reasoning("", agent_name=self._agent_name)
-            else:
-                self._write_prose("", replace=True)
+            self._prose_ids.difference_update(self._attempt_ids)
+            self._web_rows = {
+                key: row
+                for key, row in self._web_rows.items()
+                if row.item_id not in self._attempt_ids
+            }
+            self._last_tool_use_id = None
+            self._tool_names_by_id.clear()
+            self._reducer.rollback_stream_attempt(self._attempt_ids)
+            self._attempt_ids.clear()
+            return
+
+        replace = reset or event in ("replace", "reset")
+        if not replace and not chunk.text:
             return
         if chunk.is_reasoning:
-            if chunk.text:
-                self._reducer.append_reasoning(chunk.text, agent_name=self._agent_name)
-        elif chunk.text:
-            self._write_prose(chunk.text)
+            write = self._reducer.replace_reasoning if replace else self._reducer.append_reasoning
+            item = write(chunk.text or "", agent_name=self._agent_name)
+            if item is not None:
+                self._attempt_ids.add(item.item_id)
+        else:
+            self._write_prose(chunk.text or "", replace=replace)
 
     def handle_tool_event(self, event_type: str, info: dict[str, Any] | None = None) -> None:
-        if self._closed:
+        if self._closed or not display_tools_enabled():
             return
         payload = info or {}
         raw_id = payload.get("tool_use_id")
@@ -358,12 +378,13 @@ class LiveStreamingHandle:
 
         if tool_name == PTC_TOOL_NAME:
             if event_type in ("start", "delta", "replace"):
-                self._reducer.stream_sandbox_code_delta(
+                cell = self._reducer.stream_sandbox_code_delta(
                     tool_use_id,
                     chunk,
                     agent_name=self._agent_name,
                     replace=(event_type == "replace"),
                 )
+                self._attempt_ids.add(cell.item_id)
             elif event_type == "stop":
                 self._reducer.set_phase("running", detail="exec_sandbox")
             return
@@ -381,7 +402,6 @@ class LiveStreamingHandle:
             event_type == "start"
             and tool_use_id
             and payload.get("presentation_family") == "web_search"
-            and display_tools_enabled()
         ):
             row = self._reducer.start_tool_call(
                 "web_search",
@@ -391,6 +411,7 @@ class LiveStreamingHandle:
             )
             assert row is not None
             self._web_rows[tool_use_id] = row
+            self._attempt_ids.add(row.item_id)
             return
 
         if event_type == "start":
@@ -401,6 +422,7 @@ class LiveStreamingHandle:
     def finalize(self, message: PromptMessageExtended | str) -> None:
         if self._closed:
             return
+        self._attempt_ids.clear()
         self._reducer.seal_reasoning()
         if not isinstance(message, str) and display_tools_enabled():
             self._reducer.record_web_tools(
@@ -411,11 +433,42 @@ class LiveStreamingHandle:
                 if row.state == "running":
                     self._reducer.finish_tool_call(row.tool_use_id)
         _record_message_images(self._reducer, message, agent_name=self._agent_name)
-        self._reducer.finalize_prose(
-            _extract_message_text(message) or None,
+        text = _extract_message_text(message) or None
+        acknowledge = self._on_assistant_response
+        if acknowledge is not None and (text is None or not self._reconcile_split_prose(text)):
+            acknowledge = None
+        item = self._reducer.finalize_prose(
+            text,
             agent_name=self._agent_name,
             streamed_prose_ids=self._prose_ids,
         )
+        if item is not None and acknowledge is not None:
+            acknowledge(message)
+
+    def _reconcile_split_prose(self, text: str) -> bool:
+        """Keep sealed split rows in place and give the remaining final prose to the last row."""
+        turn = self._store.active_turn
+        if turn is None or len(self._prose_ids) < 2:
+            return True
+        parts = [
+            item
+            for item in turn.items
+            if isinstance(item, AssistantProseItem) and item.item_id in self._prose_ids
+        ]
+        if len(parts) < 2:
+            return True
+
+        remainder = sanitize_display_text(text)
+        for part in parts[:-1]:
+            prefix = part.markdown_text.strip()
+            remainder = remainder.lstrip()
+            if not remainder.startswith(prefix):
+                # The final snapshot rewrote a sealed row; it cannot be reconciled in place.
+                return False
+            remainder = remainder[len(prefix) :]
+        if remainder.strip() != parts[-1].markdown_text.strip():
+            parts[-1].markdown_text = remainder
+        return True
 
     def close(self) -> None:
         if self._closed:
@@ -559,9 +612,12 @@ class LiveDisplay(ConsoleDisplay):
         store: SessionActivityStore,
         reducer: ActivityReducer,
         config: Any | None = None,
+        *,
+        on_assistant_response: AssistantResponseCallback | None = None,
     ) -> None:
         self.store = store
         self.reducer = reducer
+        self._on_assistant_response = on_assistant_response
         super().__init__(config=config)
 
     # Fail-closed overrides preventing ConsoleDisplay from mutating global Rich themes
@@ -613,6 +669,7 @@ class LiveDisplay(ConsoleDisplay):
             self.reducer,
             agent_name=name or self.store.world.agent_name,
             model=model,
+            on_assistant_response=self._on_assistant_response,
         )
         try:
             yield handle
@@ -948,31 +1005,35 @@ class LiveDisplay(ConsoleDisplay):
         if isinstance(pre_content, Text) and pre_content.plain.strip():
             self.reducer.add_rich_block(pre_content, agent_name=target_agent)
         web_chips: list[str] = []
-        for item in bottom_items or ():
-            clean_chip = str(item).strip()
-            if (
-                clean_chip.lower().startswith(("web_search", "web_fetch"))
-                and clean_chip not in web_chips
-            ):
-                web_chips.append(clean_chip)
-        try:
-            from fast_agent.types import PromptMessageExtended as _PME
-            from fast_agent.ui.citation_display import web_tool_badges
+        if display_tools_enabled():
+            for item in bottom_items or ():
+                clean_chip = str(item).strip()
+                if (
+                    clean_chip.lower().startswith(("web_search", "web_fetch"))
+                    and clean_chip not in web_chips
+                ):
+                    web_chips.append(clean_chip)
+            try:
+                from fast_agent.types import PromptMessageExtended as _PME
+                from fast_agent.ui.citation_display import web_tool_badges
 
-            if isinstance(message_text, _PME):
-                if display_tools_enabled():
+                if isinstance(message_text, _PME):
                     self.reducer.record_web_tools(message_text, agent_name=target_agent)
-                for badge in web_tool_badges(message_text):
-                    if badge not in web_chips:
-                        web_chips.append(badge)
-        except Exception:
-            pass
+                    for badge in web_tool_badges(message_text):
+                        if badge not in web_chips:
+                            web_chips.append(badge)
+            except Exception:
+                pass
         if text:
-            self.reducer.finalize_prose(
+            item = self.reducer.finalize_prose(
                 text,
                 agent_name=target_agent,
                 footer_chips=web_chips or None,
+                # This producer supplied final prose directly, with no stream to reconcile.
+                streamed_prose_ids=set() if self._on_assistant_response is not None else None,
             )
+            if item is not None and self._on_assistant_response is not None:
+                self._on_assistant_response(message_text)
         _record_message_images(
             self.reducer,
             message_text,
@@ -993,7 +1054,8 @@ class LiveDisplay(ConsoleDisplay):
         *,
         agent_name: str | None = None,
     ) -> None:
-        self.reducer.attach_assistant_footer_chips(chips, agent_name=agent_name)
+        if display_tools_enabled():
+            self.reducer.attach_assistant_footer_chips(chips, agent_name=agent_name)
 
     def show_system_message(
         self,
@@ -1274,7 +1336,9 @@ class LiveDisplay(ConsoleDisplay):
                 last_msg = hist[-1]
                 text = _extract_message_text(last_msg)
                 if text:
-                    self.reducer.finalize_prose(f"**@{cname}**\n{text}", agent_name=cname)
+                    self.reducer.finalize_prose(
+                        f"**@{cname}**\n\n{text}", agent_name=cname, streamed_prose_ids=set()
+                    )
                 _record_message_images(self.reducer, last_msg, agent_name=cname)
 
 

@@ -10,8 +10,13 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx2
-from mcp.client.auth import OAuthFlowError, OAuthRegistrationError
-from mcp.shared.exceptions import MCPError
+from mcp.client.oauth import OAuthError, PreRegistrationRequiredError
+from mcp.shared.exceptions import (
+    ConnectionClosedError,
+    MCPError,
+    RequestTimeoutError,
+    SessionNotFoundError,
+)
 
 from fast_agent.core.exceptions import (
     FastAgentError,
@@ -138,8 +143,11 @@ def _select_typed_cause(exceptions: list[BaseException]) -> BaseException:
         asyncio.CancelledError,
         OAuthFlowCancelledError,
         OAuthCallbackTimeoutError,
-        OAuthRegistrationError,
-        OAuthFlowError,
+        PreRegistrationRequiredError,
+        OAuthError,
+        SessionNotFoundError,
+        RequestTimeoutError,
+        ConnectionClosedError,
         httpx2.HTTPStatusError,
         TimeoutError,
         MCPError,
@@ -164,17 +172,19 @@ def _failure_kind_and_stage(
         return "cancelled", default_stage
     if isinstance(cause, OAuthCallbackTimeoutError):
         return "timeout", "auth"
-    if isinstance(cause, (OAuthRegistrationError, OAuthFlowError)):
+    if isinstance(cause, OAuthError):
         return "oauth_failed", "auth"
     if isinstance(cause, httpx2.HTTPStatusError):
         if cause.response.status_code in {401, 403}:
             return "unauthorized", "auth"
         return ("server" if cause.response.status_code >= 500 else "transport"), default_stage
-    if isinstance(cause, TimeoutError):
+    if isinstance(cause, (TimeoutError, RequestTimeoutError)):
         return "timeout", default_stage
+    if isinstance(cause, SessionNotFoundError):
+        return "session_lost", default_stage
+    if isinstance(cause, ConnectionClosedError):
+        return "transport", default_stage
     if isinstance(cause, MCPError):
-        if cause.code == -32600 and cause.message == "Session terminated":
-            return "session_lost", default_stage
         return "protocol", default_stage
     if isinstance(cause, (FileNotFoundError, PermissionError)):
         return "process", "launch"
@@ -289,7 +299,7 @@ def _failure_remediation(
             if login_target
             else "Authenticate on the fast-agent host, then retry."
         )
-        if isinstance(selected, OAuthRegistrationError):
+        if isinstance(selected, PreRegistrationRequiredError):
             guidance = (
                 "Configure `--client-metadata-url <https-url>` (CIMD) or use bearer "
                 "authentication with `--auth <token>`, then retry."

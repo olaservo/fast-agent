@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 from rich.cells import cell_len
 from rich.console import Console
+from rich.style import Style
 from rich.text import Text
 
 from fast_agent.ui.context_usage_display import resolve_context_severity
@@ -374,8 +375,6 @@ from fast_agent.utils.count_display import format_bytes
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
 
-    from rich.style import Style
-
     from fast_agent.ui.live.keymap_spec import InspectorTab
     from fast_agent.ui.live.model import RequestInferenceMetrics
 
@@ -398,6 +397,7 @@ def render_phase_ribbon(
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
     active_elicitation: ElicitationSheetRequest | None = None,
+    show_interrupt_hint: bool = True,
 ) -> Text | None:
     """Render the active phase line framed by vertical spinner bars + elapsed time, or ``None`` when idle."""
     is_no_color = no_color_enabled() if no_color is None else no_color
@@ -434,10 +434,11 @@ def render_phase_ribbon(
     elapsed_str = _fmt_live_seconds(max(0.0, time.monotonic() - started))
 
     right = Text()
-    if safe_cols >= 76:
-        right.append("esc to interrupt", style=muted)
-    elif safe_cols >= 56:
-        right.append("esc to stop", style=muted)
+    if show_interrupt_hint:
+        if safe_cols >= 76:
+            right.append("esc to interrupt", style=muted)
+        elif safe_cols >= 56:
+            right.append("esc to stop", style=muted)
     right_len = cell_len(right.plain)
 
     line = Text()
@@ -504,11 +505,10 @@ def render_composer_rule(
     right_mlt = Text()
     if multiline and safe_cols >= 40:
         sep = " . " if ascii_mode else " · "
-        mlt_label = (
-            f"multiline{sep}alt+enter send{sep}ctrl+t"
-            if safe_cols >= 64
-            else f"multiline{sep}alt+enter"
-        )
+        if safe_cols >= 64:
+            mlt_label = f"multiline{sep}ctrl+j send{sep}shift/alt+enter newline{sep}ctrl+t"
+        else:
+            mlt_label = f"multiline{sep}ctrl+j send"
         right_mlt.append(mlt_label, style=muted)
 
     if toast:
@@ -1088,7 +1088,7 @@ def render_image_caption(
     target = _normalize_link_target(item.uri) if item.uri else ""
     link = make_link_style(target, no_color=no_color) if target else None
     accent = resolve_style("role.peer", no_color=no_color)
-    cap = Text()
+    cap = Text(style=Style(link=link.link) if link else "")
     cap.append("[img] " if ascii_mode else "▣ ", style=accent)
     cap.append(title or "Image", style=link or resolve_style("strong", no_color=no_color))
     cap.append(sep, style=muted)
@@ -1287,6 +1287,14 @@ class IncrementalProseTailCache:
         return out
 
 
+def notice_message(item: LifecycleNoticeItem, detail: DisclosureLevel, cols: int) -> str:
+    """Keep compact acknowledgements on one line without clipping accompanying task updates."""
+    if detail == "detail" or item.compact_message is None:
+        return item.message
+    heading, sep, body = item.compact_message.partition("\n")
+    return truncate_text_cells(Text(heading), cols).plain + sep + body
+
+
 def render_item_parts(
     item: TranscriptItem,
     *,
@@ -1305,6 +1313,10 @@ def render_item_parts(
     g = glyphs or resolve_glyph_set()
     muted = resolve_style("muted", no_color=is_no_color)
     focus_s = resolve_style("focus", no_color=is_no_color)
+
+    # `none` is receipt-only; every other renderer keeps minimal semantics.
+    if detail == "none" and not isinstance(item, (TurnReceiptItem, PluginPostTurnItem)):
+        detail = "minimal"
 
     if isinstance(item, UserPromptItem):
         user_rail_s = resolve_style("role.user_strong", no_color=is_no_color)
@@ -1397,10 +1409,10 @@ def render_item_parts(
             else (slot if item.kind in ("warning", "error", "web") else "muted"),
             no_color=is_no_color,
         )
-        body = Text(item.message, style=msg_style)
+        body_w = max(8, cols - 2)
+        body = Text(notice_message(item, detail, body_w), style=msg_style)
         if item.count > 1:
             body.append(f" (×{item.count})", style=muted)
-        body_w = max(8, cols - 2)
         wrapped = _wrap_cell_text(body, body_w)
         out = Text()
         for idx_ln, ln in enumerate(wrapped):
@@ -1716,6 +1728,8 @@ def render_item_parts(
         ]
 
     if isinstance(item, PluginPostTurnItem):
+        if detail == "none":
+            return []
         return [
             RenderedBlockPart(kind="chrome", text=line)
             for line in render_plugin_post_turn_lines(item, cols=cols, no_color=is_no_color)
@@ -2059,6 +2073,8 @@ def render_turn_receipt_lines(
     no_color: bool | None = None,
 ) -> list[Text]:
     """Render the end-of-turn receipt: headline, then delegation / perf / cache lines by tier."""
+    if disclosure == "none":
+        return []
     if not _receipt_has_content(item):
         return []
     is_no_color = no_color_enabled() if no_color is None else no_color
